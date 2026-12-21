@@ -284,14 +284,73 @@ describe("deriveLatestContextWindowSnapshot", () => {
     });
     expect(cleared?.autoCompactThreshold).toBeNull();
 
-    // Non-Antigravity providers keep their provider-reported threshold untouched.
+    // Claude keeps its provider-reported threshold when no rule matches.
     const claudeSnapshot = { ...baseSnapshot!, autoCompactThreshold: 167_000 };
     expect(
       withConfiguredAutoCompactThreshold(
         claudeSnapshot,
         { driver: ProviderDriverKind.make("claudeAgent"), providerInstanceId: claude },
-        { providerInstances: {} },
+        { providerInstances: {}, compactionRules: [] },
       ),
     ).toBe(claudeSnapshot);
+
+    // Universal compactionRules apply live across Codex, Claude, and percentage rules, respecting off & supportsCompact.
+    const codexTarget = {
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: codex,
+      model: "gpt-5.4",
+      supportsCompact: true,
+    };
+    const codexWithPct = withConfiguredAutoCompactThreshold(baseSnapshot, codexTarget, {
+      providerInstances: {},
+      compactionRules: [
+        { id: "r-pct", providerInstanceId: codex, threshold: { kind: "percent", percent: 50 } },
+      ],
+    });
+    expect(codexWithPct?.autoCompactThreshold).toBe(524_288);
+
+    // Exempting a model via off clears the tick on non-Claude providers immediately.
+    const codexExempt = withConfiguredAutoCompactThreshold(codexWithPct, codexTarget, {
+      providerInstances: {},
+      compactionRules: [
+        { id: "r-pct", providerInstanceId: codex, threshold: { kind: "percent", percent: 50 } },
+        { id: "r-off", model: "gpt-5.4", threshold: { kind: "off" } },
+      ],
+    });
+    expect(codexExempt?.autoCompactThreshold).toBeNull();
+
+    // Providers not advertising compact are left untouched.
+    expect(
+      withConfiguredAutoCompactThreshold(
+        baseSnapshot,
+        { ...codexTarget, supportsCompact: false },
+        {
+          providerInstances: {},
+          compactionRules: [{ id: "r-global", threshold: { kind: "tokens", tokens: 400_000 } }],
+        },
+      ),
+    ).toBe(baseSnapshot);
+
+    // Claude gets live overlay when a rule matches.
+    const claudeWithRule = withConfiguredAutoCompactThreshold(
+      claudeSnapshot,
+      {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        providerInstanceId: claude,
+        model: "claude-opus-4-7",
+        supportsCompact: true,
+      },
+      {
+        providerInstances: {},
+        compactionRules: [
+          {
+            id: "r-claude",
+            model: "claude-opus-4-7",
+            threshold: { kind: "tokens", tokens: 400_000 },
+          },
+        ],
+      },
+    );
+    expect(claudeWithRule?.autoCompactThreshold).toBe(400_000);
   });
 });

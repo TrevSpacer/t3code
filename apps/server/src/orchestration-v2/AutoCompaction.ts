@@ -55,9 +55,13 @@ function latestContextReading(
   return best;
 }
 
+export type AutoCompactionThresholdResolver =
+  | number
+  | ((usage: { readonly maxTokens: number | null }) => number | undefined);
+
 /**
  * Decides whether a completed thread turn should trigger a server-initiated `/compact` because
- * its latest context reading reached `thresholdTokens`. Pure guard set: never mid-tool-loop,
+ * its latest context reading reached the resolved threshold. Pure guard set: never mid-tool-loop,
  * never over pending approvals/background work/queued runs, and never on compaction runs or
  * stale pre-compaction usage snapshots.
  */
@@ -72,9 +76,14 @@ export function autoCompactionTarget(
     turnItems,
     contextTransfers,
   }: AutoCompactionRecords,
-  thresholdTokens: number,
-): { readonly runId: (typeof runs)[number]["id"] } | null {
-  if (!Number.isFinite(thresholdTokens) || thresholdTokens <= 0) return null;
+  resolveThreshold: AutoCompactionThresholdResolver,
+): { readonly runId: (typeof runs)[number]["id"]; readonly thresholdTokens: number } | null {
+  if (
+    typeof resolveThreshold === "number" &&
+    (!Number.isFinite(resolveThreshold) || resolveThreshold <= 0)
+  ) {
+    return null;
+  }
   if (thread.deletedAt !== null || thread.archivedAt !== null) return null;
   if (thread.settledAt !== null || thread.settledOverride === "settled") return null;
   if (!isListedThreadLineage(thread.lineage)) return null;
@@ -131,6 +140,13 @@ export function autoCompactionTarget(
 
   const usage = latestContextReading(providerThread, providerTurns);
   if (usage === null) return null;
+  const thresholdTokens =
+    typeof resolveThreshold === "function"
+      ? resolveThreshold({ maxTokens: usage.maxTokens })
+      : resolveThreshold;
+  if (thresholdTokens === undefined || !Number.isFinite(thresholdTokens) || thresholdTokens <= 0) {
+    return null;
+  }
   if (usage.maxTokens !== null && thresholdTokens >= usage.maxTokens) return null;
   if (usage.usedTokens < thresholdTokens) return null;
 
@@ -149,5 +165,5 @@ export function autoCompactionTarget(
     return null;
   }
 
-  return { runId: latestRun.id };
+  return { runId: latestRun.id, thresholdTokens };
 }

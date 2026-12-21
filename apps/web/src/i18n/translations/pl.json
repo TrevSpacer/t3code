@@ -25612,5 +25612,27 @@
     ]
   ],
   "945d51eefb352167": "Gość wysłał wiadomość do tego wątku. Przejrzyj ją, zanim uśpisz wątek.",
-  "1e7db752035af50b": "Ten wątek wciąż rozpoczyna turę. Spróbuj ponownie, gdy będzie działał."
+  "1e7db752035af50b": "Ten wątek wciąż rozpoczyna turę. Spróbuj ponownie, gdy będzie działał.",
+  "66af678bcf2e79ea": "Reguły automatycznego kompaktowania",
+  "a089a0cc9a5db160": "auto kompaktowanie próg tokeny procent model dostawca okno kontekstu reguły",
+  "8b3f4556a631c7aa": "% okna",
+  "cc1f3595a24fc50a": "Wył. (domyślne dostawcy)",
+  "f17cb37a1cbb47fd": "Reguła dla tego dostawcy i modelu już istnieje.",
+  "0eb710d980e7673a": ["Możesz skonfigurować maksymalnie ", ["_gt_1"], " reguł kompaktowania."],
+  "0f70a2c732f7c829": "Wpisz identyfikator modelu lub wybierz Wszystkie modele.",
+  "bf1c1bcd19a23133": ["Wpisz liczbę całkowitą od ", ["_gt_1"], " do ", ["_gt_2"], " tokenów."],
+  "e64c8fbde528bfbb": ["Wpisz liczbę całkowitą od ", ["_gt_1"], "% do ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Automatycznie kompaktuj rozmowy po osiągnięciu liczby tokenów lub procentu okna kontekstu modelu. Bardziej szczegółowe reguły (dostawca + model) nadpisują szersze reguły, a Wył. wyłącza model z szerszych reguł.",
+  "5aea34d6e453bfd3": "Wyczyść wszystkie reguły automatycznego kompaktowania",
+  "cb2443501424da0c": "Dostawca reguły",
+  "07acc1348cc226a4": "Model reguły",
+  "3a6cc2ccead5e6d8": "Wszystkie modele",
+  "6191ccd964d3013e": "Własny model…",
+  "4910319e0efeba97": "np. gemini-4-neon",
+  "2276d402ea6773e9": "Identyfikator własnego modelu",
+  "990be38814fed825": "Typ progu reguły",
+  "2a9173d5e5f486f2": "Próg tokenów",
+  "30e9b7f9ae3a75eb": "Procentowy próg kontekstu",
+  "7df20d143cb88f8d": "Dodaj regułę",
+  "d1907243608a3221": "Usuń regułę automatycznego kompaktowania"
 }

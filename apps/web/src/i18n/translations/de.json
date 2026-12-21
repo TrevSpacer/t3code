@@ -23978,5 +23978,33 @@
     ]
   ],
   "945d51eefb352167": "Ein Gast hat diesem Thread eine Nachricht geschickt. Sieh sie dir an, bevor du den Thread zurückstellst.",
-  "1e7db752035af50b": "Dieser Thread startet noch eine Runde. Versuch es erneut, sobald er läuft."
+  "1e7db752035af50b": "Dieser Thread startet noch eine Runde. Versuch es erneut, sobald er läuft.",
+  "66af678bcf2e79ea": "Regeln für automatisches Komprimieren",
+  "a089a0cc9a5db160": "auto komprimieren schwellenwert tokens prozent modell anbieter kontextfenster regeln",
+  "8b3f4556a631c7aa": "% des Fensters",
+  "cc1f3595a24fc50a": "Aus (Anbieterstandard)",
+  "f17cb37a1cbb47fd": "Für diesen Anbieter und dieses Modell existiert bereits eine Regel.",
+  "0eb710d980e7673a": ["Du kannst höchstens ", ["_gt_1"], " Komprimierungsregeln konfigurieren."],
+  "0f70a2c732f7c829": "Gib eine Modellkennung ein oder wähle Alle Modelle.",
+  "bf1c1bcd19a23133": [
+    "Gib eine ganze Zahl zwischen ",
+    ["_gt_1"],
+    " und ",
+    ["_gt_2"],
+    " Tokens ein."
+  ],
+  "e64c8fbde528bfbb": ["Gib eine ganze Zahl zwischen ", ["_gt_1"], "% und ", ["_gt_2"], "% ein."],
+  "c35a7e791368a9f9": "Unterhaltungen automatisch bei einer Token-Anzahl oder einem Prozentsatz des Modell-Kontextfensters komprimieren. Spezifischere Regeln (Anbieter + Modell) überschreiben allgemeinere Regeln, und Aus nimmt ein Modell von allgemeineren Regeln aus.",
+  "5aea34d6e453bfd3": "Alle Regeln für automatisches Komprimieren löschen",
+  "cb2443501424da0c": "Anbieter der Regel",
+  "07acc1348cc226a4": "Modell der Regel",
+  "3a6cc2ccead5e6d8": "Alle Modelle",
+  "6191ccd964d3013e": "Benutzerdefiniertes Modell…",
+  "4910319e0efeba97": "z. B. gemini-4-neon",
+  "2276d402ea6773e9": "Slug des benutzerdefinierten Modells",
+  "990be38814fed825": "Schwellenwerttyp der Regel",
+  "2a9173d5e5f486f2": "Token-Schwellenwert",
+  "30e9b7f9ae3a75eb": "Kontext-Prozentschwellenwert",
+  "7df20d143cb88f8d": "Regel hinzufügen",
+  "d1907243608a3221": "Regel für automatisches Komprimieren entfernen"
 }

@@ -1491,6 +1491,69 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+export const COMPACTION_RULE_MIN_TOKENS = 100_000;
+export const COMPACTION_RULE_MAX_TOKENS = 1_000_000;
+export const COMPACTION_RULE_MIN_PERCENT = 10;
+export const COMPACTION_RULE_MAX_PERCENT = 95;
+export const COMPACTION_RULES_MAX_COUNT = 64;
+
+export const CompactionRuleThreshold = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("tokens"),
+    tokens: Schema.Int.check(
+      Schema.isBetween({
+        minimum: COMPACTION_RULE_MIN_TOKENS,
+        maximum: COMPACTION_RULE_MAX_TOKENS,
+      }),
+    ),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("percent"),
+    percent: Schema.Int.check(
+      Schema.isBetween({
+        minimum: COMPACTION_RULE_MIN_PERCENT,
+        maximum: COMPACTION_RULE_MAX_PERCENT,
+      }),
+    ),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("off"),
+  }),
+]);
+export type CompactionRuleThreshold = typeof CompactionRuleThreshold.Type;
+
+export const CompactionRule = Schema.Struct({
+  id: TrimmedNonEmptyString,
+  providerInstanceId: Schema.optionalKey(ProviderInstanceId),
+  model: Schema.optionalKey(TrimmedNonEmptyString),
+  threshold: CompactionRuleThreshold,
+});
+export type CompactionRule = typeof CompactionRule.Type;
+
+export const CompactionRulesPatch = Schema.Array(CompactionRule).check(
+  Schema.isMaxLength(COMPACTION_RULES_MAX_COUNT),
+);
+const decodeCompactionRuleOption = Schema.decodeUnknownOption(CompactionRule);
+const encodeCompactionRuleSync = Schema.encodeSync(CompactionRule);
+export const CompactionRulesSetting = Schema.Array(Schema.Unknown).pipe(
+  Schema.decodeTo(
+    Schema.Array(CompactionRule),
+    SchemaTransformation.transform<
+      ReadonlyArray<typeof CompactionRule.Encoded>,
+      ReadonlyArray<unknown>
+    >({
+      decode: (values) =>
+        values
+          .flatMap((value) => {
+            const decoded = decodeCompactionRuleOption(value);
+            return Option.isSome(decoded) ? [encodeCompactionRuleSync(decoded.value)] : [];
+          })
+          .slice(0, COMPACTION_RULES_MAX_COUNT),
+      encode: (values) => values,
+    }),
+  ),
+);
+
 export const ServerSettings = Schema.Struct({
   // Null means unmigrated; empty is authoritative and must not resurrect cleared preferences.
   favorites: Schema.NullOr(ModelFavorites).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
@@ -1601,6 +1664,8 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(false)),
   ),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  /** Per-provider and per-model auto-compact rules. Invalid entries drop individually on decode. */
+  compactionRules: CompactionRulesSetting.pipe(Schema.withDecodingDefault(Effect.succeed([]))),
   snoozeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   autoResumeLimitedThreads: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   snoozePresets: SnoozePresetSettings.pipe(
@@ -2212,11 +2277,35 @@ export const resolveIdleCompaction = (
   return override === "default" ? globalIdleCompaction(settings) : override;
 };
 
-/** Configured turn-boundary auto-compact threshold for server-managed providers (currently Antigravity). */
-export const resolveAutoCompactThreshold = (
-  settings: Pick<ServerSettings, "providerInstances">,
+export type ResolvedCompactionPolicy =
+  | {
+      readonly kind: "threshold";
+      readonly tokens: number;
+      readonly source: "rule" | "instance_window";
+      readonly ruleId?: string;
+    }
+  | {
+      readonly kind: "off";
+      readonly ruleId: string;
+    }
+  | {
+      readonly kind: "default";
+    };
+
+export type CompactionPolicySettings = Pick<ServerSettings, "providerInstances"> & {
+  readonly compactionRules?: ReadonlyArray<CompactionRule> | undefined;
+};
+
+function normalizeCompactionModel(model: string | null | undefined): string | undefined {
+  if (model == null) return undefined;
+  const trimmed = model.trim();
+  return trimmed.length > 0 ? trimmed.toLowerCase() : undefined;
+}
+
+function resolveLegacyAntigravityWindow(
+  settings: CompactionPolicySettings,
   instanceId: ProviderInstanceId,
-): number | undefined => {
+): number | undefined {
   const instance = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
@@ -2228,6 +2317,109 @@ export const resolveAutoCompactThreshold = (
     Option.filter((value) => Number.isSafeInteger(value) && value > 0),
     Option.getOrUndefined,
   );
+}
+
+/**
+ * Resolves effective auto-compact policy for an instance/model across `compactionRules`
+ * (4-tier specificity: instance+model > model > instance > global) and legacy Antigravity
+ * `autoCompactWindow`. Pure single-pass evaluation with ceiling and unknown-window guards.
+ */
+export const resolveCompactionPolicy = (
+  settings: CompactionPolicySettings,
+  target: {
+    readonly instanceId: ProviderInstanceId;
+    readonly model?: string | null | undefined;
+    readonly maxTokens?: number | null | undefined;
+  },
+): ResolvedCompactionPolicy => {
+  const normalizedModel = normalizeCompactionModel(target.model);
+  const maxTokens =
+    typeof target.maxTokens === "number" &&
+    Number.isFinite(target.maxTokens) &&
+    target.maxTokens > 0
+      ? target.maxTokens
+      : null;
+
+  let matched: CompactionRule | undefined;
+  let matchedTier = 0; // 4 = instance+model, 3 = model, 2 = instance, 1 = global
+  for (const rule of settings.compactionRules ?? []) {
+    const ruleModel = normalizeCompactionModel(rule.model);
+    if (rule.providerInstanceId !== undefined && rule.providerInstanceId !== target.instanceId) {
+      continue;
+    }
+    if (ruleModel !== undefined && ruleModel !== normalizedModel) {
+      continue;
+    }
+    const tier =
+      rule.providerInstanceId !== undefined
+        ? ruleModel !== undefined
+          ? 4
+          : 2
+        : ruleModel !== undefined
+          ? 3
+          : 1;
+    if (tier > matchedTier) {
+      matched = rule;
+      matchedTier = tier;
+      if (tier === 4) break;
+    }
+  }
+
+  if (matched !== undefined) {
+    switch (matched.threshold.kind) {
+      case "off":
+        return { kind: "off", ruleId: matched.id };
+      case "percent": {
+        if (maxTokens === null) return { kind: "default" };
+        const tokens = Math.round((maxTokens * matched.threshold.percent) / 100);
+        return tokens > 0 && tokens < maxTokens
+          ? { kind: "threshold", tokens, source: "rule", ruleId: matched.id }
+          : { kind: "default" };
+      }
+      case "tokens": {
+        const { tokens } = matched.threshold;
+        if (maxTokens !== null && tokens >= maxTokens) return { kind: "default" };
+        return { kind: "threshold", tokens, source: "rule", ruleId: matched.id };
+      }
+      default: {
+        const exhaustive: never = matched.threshold;
+        return exhaustive;
+      }
+    }
+  }
+
+  const legacyWindow = resolveLegacyAntigravityWindow(settings, target.instanceId);
+  if (legacyWindow !== undefined && (maxTokens === null || legacyWindow < maxTokens)) {
+    return { kind: "threshold", tokens: legacyWindow, source: "instance_window" };
+  }
+  return { kind: "default" };
+};
+
+/** O(1) pre-filter returning true if any global/instance compaction rule or legacy Antigravity window may apply. */
+export const hasAnyCompactionRuleForInstance = (
+  settings: CompactionPolicySettings,
+  instanceId: ProviderInstanceId,
+): boolean => {
+  for (const rule of settings.compactionRules ?? []) {
+    if (
+      rule.threshold.kind !== "off" &&
+      (rule.providerInstanceId === undefined || rule.providerInstanceId === instanceId)
+    ) {
+      return true;
+    }
+  }
+  return resolveLegacyAntigravityWindow(settings, instanceId) !== undefined;
+};
+
+/** Configured auto-compact token threshold for an instance/model, or undefined when off or using provider default. */
+export const resolveAutoCompactThreshold = (
+  settings: CompactionPolicySettings,
+  instanceId: ProviderInstanceId,
+  model?: string | null | undefined,
+  maxTokens?: number | null | undefined,
+): number | undefined => {
+  const policy = resolveCompactionPolicy(settings, { instanceId, model, maxTokens });
+  return policy.kind === "threshold" ? policy.tokens : undefined;
 };
 
 export const ServerSettingsOperation = Schema.Literals([
@@ -2414,6 +2606,7 @@ export const ServerSettingsPatch = Schema.Struct({
   sidebarAutoSettleAfterDays: Schema.optionalKey(Schema.NullOr(SidebarAutoSettleAfterDays)),
   compactIdleThreads: Schema.optionalKey(LegacyCompactIdleThreads),
   idleCompaction: Schema.optionalKey(IdleCompactionMode),
+  compactionRules: Schema.optionalKey(CompactionRulesPatch),
   sidebarAutoSettleKeepPullRequests: Schema.optionalKey(Schema.Boolean),
   sidebarAutoSettleOnMerge: Schema.optionalKey(Schema.Boolean),
   autoResumeLimitedThreads: Schema.optionalKey(Schema.Boolean),

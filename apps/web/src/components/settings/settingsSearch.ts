@@ -846,6 +846,13 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("claude context compaction idle cache tokens usage summary resume")],
   },
   {
+    id: "compaction-rules",
+    title: msg("Auto-compact rules"),
+    to: "/settings/providers",
+    scope: "environment-defaults",
+    searchTerms: [msg("auto compact threshold tokens percent model provider context window rules")],
+  },
+  {
     id: "auto-settle-merged-threads",
     title: msg("Auto-settle merged threads"),
     to: "/settings/threads",

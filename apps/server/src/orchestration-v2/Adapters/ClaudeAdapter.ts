@@ -162,7 +162,9 @@ import {
   type ProviderThreadId,
   type RunId,
   type ResolvedMcpServer,
+  type CompactionPolicySettings,
   type ThreadId,
+  resolveCompactionPolicy,
   resolveIdleCompaction,
 } from "@t3tools/contracts";
 
@@ -371,6 +373,33 @@ const CLAUDE_BACKGROUND_COMPACTION_TIMEOUT = "20 minutes";
 // Claude Code's isEnvTruthy.
 function isClaudeEnvTruthy(value: string | undefined): boolean {
   return value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
+}
+
+export function resolveClaudeCompactionRuleWindow(
+  settings: CompactionPolicySettings,
+  instanceId: ProviderInstanceId,
+  model: string,
+  maxTokens: number | null,
+):
+  | { readonly kind: "rule"; readonly window: string }
+  | { readonly kind: "off" }
+  | { readonly kind: "default" } {
+  const policy = resolveCompactionPolicy(settings, { instanceId, model, maxTokens });
+  if (policy.kind === "off") return { kind: "off" };
+  if (policy.kind === "threshold" && policy.source === "rule") {
+    // Claude compacts CLAUDE_AUTO_COMPACT_RESERVE_TOKENS short of CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    // translate rule thresholds so a 400,000 rule compacts Claude at 400,000.
+    const windowTokens = policy.tokens + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS;
+    if (
+      windowTokens < 100_000 ||
+      windowTokens > 1_000_000 ||
+      (maxTokens !== null && windowTokens >= maxTokens)
+    ) {
+      return { kind: "off" };
+    }
+    return { kind: "rule", window: String(windowTokens) };
+  }
+  return { kind: "default" };
 }
 
 function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
@@ -2723,6 +2752,8 @@ export function makeClaudeQueryOptions(input: {
    * CLAUDE_CODE_ENABLE_CFC=1. Claude Code still lets user and managed settings turn it off.
    */
   readonly claudeInChrome?: boolean;
+  /** Resolved live auto-compact window override ("" explicitly disables instance autoCompactWindow). */
+  readonly autoCompactWindowOverride?: string;
 }): ClaudeAgentSdkQueryOptions {
   const compiledSelection = compileClaudeModelSelection(input.modelSelection, input.modelCatalog);
   const {
@@ -2771,10 +2802,14 @@ export function makeClaudeQueryOptions(input: {
       : typeof input.sdkSettings === "object" && input.sdkSettings !== null
         ? ({ ...input.sdkSettings, ...selectionSettings } as ClaudeSdkSettings)
         : selectionSettings;
+  const rawAutoCompactWindow =
+    input.autoCompactWindowOverride !== undefined
+      ? input.autoCompactWindowOverride
+      : input.settings?.autoCompactWindow;
   const autoCompactWindow =
-    input.settings?.autoCompactWindow === undefined || input.settings.autoCompactWindow.length === 0
+    rawAutoCompactWindow === undefined || rawAutoCompactWindow.length === 0
       ? undefined
-      : input.settings.autoCompactWindow;
+      : rawAutoCompactWindow;
   const compactQuerySettings =
     autoCompactWindow === undefined
       ? querySettings
@@ -5982,6 +6017,7 @@ const claudeQueryLeftNoSession = (query: ClaudeLiveQueryContext) =>
 interface ClaudeLiveQueryContext {
   // What the process was opened with; a background compaction runs its copy the same way.
   readonly options: ClaudeAgentSdkQueryOptions;
+  readonly appliedAutoCompactWindow: string;
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   nativeThreadId: string;
   readonly settingsCwd: string | null;
@@ -6717,10 +6753,40 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     Effect.provideService(Path.Path, path),
   );
 
+  const readClaudeRuleWindow = (modelSelection: ModelSelection, catalog = modelCatalog) =>
+    Option.isNone(serverSettings)
+      ? Effect.succeed({ kind: "default" } as const)
+      : serverSettings.value.getSettings.pipe(
+          Effect.map((current) =>
+            resolveClaudeCompactionRuleWindow(
+              current,
+              adapterOptions.instanceId,
+              modelSelection.model,
+              claudeContextWindow(modelSelection, catalog),
+            ),
+          ),
+          Effect.orElseSucceed(() => ({ kind: "default" }) as const),
+        );
+
+  const effectiveQueryAutoCompactWindow = (
+    modelSelection: ModelSelection,
+    catalog = modelCatalog,
+  ) =>
+    readClaudeRuleWindow(modelSelection, catalog).pipe(
+      Effect.map((rule) =>
+        rule.kind === "rule"
+          ? rule.window
+          : rule.kind === "off"
+            ? ""
+            : adapterOptions.settings.autoCompactWindow,
+      ),
+    );
+
   const resolveAutoCompactWindow = Effect.fn("ClaudeAdapter.resolveAutoCompactWindow")(function* (
     cwd: string | null,
     modelSelection: ModelSelection,
     launchArgSettings: ClaudeSdkSettings | undefined,
+    catalog = modelCatalog,
   ) {
     const launchEnvString = (name: string) => {
       const value = launchArgSettings?.env?.[name];
@@ -6750,7 +6816,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       (entry) => typeof entry?.autoCompactEnabled === "boolean",
     );
     if (explicitEnabled?.autoCompactEnabled === false) return "";
-    if (adapterOptions.settings.autoCompactWindow !== "")
+    const ruleWindow = yield* readClaudeRuleWindow(modelSelection, catalog);
+    if (ruleWindow.kind === "rule") return ruleWindow.window;
+    if (ruleWindow.kind === "default" && adapterOptions.settings.autoCompactWindow !== "")
       return adapterOptions.settings.autoCompactWindow;
     const validWindow = (value: unknown) => {
       const selected = Option.getOrUndefined(decodeClaudeCompactWindow(value));
@@ -15495,6 +15563,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : openedQueryPolicyKey;
           const promptSuggestions =
             canSuggestPrompt(turnInput) && (yield* promptSuggestionsEnabled);
+          const desiredAutoCompactWindow = yield* effectiveQueryAutoCompactWindow(
+            turnInput.modelSelection,
+            existing === null ? modelCatalog : yield* routedCatalogFor(existing),
+          );
           let replaceIdleProcess = false;
           if (
             !turnInput.resume &&
@@ -15513,9 +15585,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 nativeThreadId,
                 (yield* Ref.get(wakeBuffers)).get(nativeThreadId)?.messages ?? [],
               ));
-            // The SDK fixes suggestions at launch. Resume with the new option only when no work would be lost.
+            // The SDK fixes suggestions and compaction window at launch. Resume with the new option only when no work would be lost.
             if (
-              existing.options.promptSuggestions !== promptSuggestions &&
+              (existing.options.promptSuggestions !== promptSuggestions ||
+                existing.appliedAutoCompactWindow !== desiredAutoCompactWindow) &&
               !keepsWork &&
               !heldTurnNotificationsByNativeThread.has(nativeThreadId) &&
               !sessionCronsByNativeThread.has(nativeThreadId) &&
@@ -15708,6 +15781,10 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               : claudeSdkLaunchArgSettings(launchArgSettings),
             mcpOverrides.sdkSettings,
           );
+          const openedAutoCompactWindow = yield* effectiveQueryAutoCompactWindow(
+            turnInput.modelSelection,
+            catalog,
+          );
           const queryOptions = makeClaudeQueryOptions({
             agentFeedback: turnInput.agentFeedback ?? "off",
             modelSelection: turnInput.modelSelection,
@@ -15762,6 +15839,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ...(appendSystemPromptFileText === undefined ? {} : { appendSystemPromptFileText }),
             ...(toolSearchOverride === undefined ? {} : { toolSearchOverride }),
             claudeInChrome,
+            autoCompactWindowOverride: openedAutoCompactWindow,
           });
           if (shouldResume) {
             yield* adoptClaudeSessionTaskList({
@@ -15837,6 +15915,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           autoCompactThresholds.delete(nativeThreadId);
           const context: ClaudeLiveQueryContext = {
             options: queryOptions,
+            appliedAutoCompactWindow: openedAutoCompactWindow,
             queryPolicy,
             nativeThreadId,
             settingsCwd: turnInput.runtimePolicy.cwd,
@@ -16218,6 +16297,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               querySession.settingsCwd,
               turnInput.modelSelection,
               querySession.launchArgSettings,
+              turnCatalog,
             );
             const context: ActiveClaudeTurnContext = {
               input:

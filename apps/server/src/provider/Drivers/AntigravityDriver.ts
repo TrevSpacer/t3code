@@ -5,7 +5,6 @@ import {
   ProviderDriverKind,
   type ProviderInstallState,
   ProviderSetupError,
-  resolveAutoCompactThreshold,
   RuntimeMode,
   type ServerProvider,
   settingsSecretLiteral,
@@ -1232,11 +1231,6 @@ export const AntigravityDriver: ProviderDriver<
           defaultModel,
           models: Effect.map(provider.snapshot.getSnapshot, (snapshot) => snapshot.models),
           supportsNativeGoals,
-          getAutoCompactThreshold: () =>
-            host.settings.get.pipe(
-              Effect.map((current) => resolveAutoCompactThreshold(current, instanceId)),
-              Effect.orElseSucceed(() => undefined),
-            ),
           profileDirectory,
           onSessionStarted: (started, cwd, session) =>
             provider

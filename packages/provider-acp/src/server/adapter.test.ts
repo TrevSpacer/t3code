@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { EnvironmentId, McpServerName, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  McpServerName,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  resolveAutoCompactThreshold,
+  ThreadId,
+} from "@t3tools/contracts";
 
 import {
   acpMcpContext,
@@ -112,6 +119,46 @@ describe("acpWithAutoCompactThreshold", () => {
     ).toEqual({
       usedTokens: 120_000,
       maxTokens: 200_000,
+    });
+
+    // Per-model and percentage compactionRules compose cleanly with acpWithAutoCompactThreshold.
+    const kiroInstance = ProviderInstanceId.make("kiro");
+    const settings = {
+      providerInstances: {
+        [kiroInstance]: { driver: ProviderDriverKind.make("kiro"), config: {} },
+      },
+      compactionRules: [
+        {
+          id: "pct",
+          providerInstanceId: kiroInstance,
+          threshold: { kind: "percent" as const, percent: 40 },
+        },
+        {
+          id: "off-fast",
+          providerInstanceId: kiroInstance,
+          model: "fast-model",
+          threshold: { kind: "off" as const },
+        },
+      ],
+    };
+    expect(
+      acpWithAutoCompactThreshold(
+        { usedTokens: 120_000, maxTokens: 1_000_000 },
+        resolveAutoCompactThreshold(settings, kiroInstance, "pro-model", 1_000_000),
+      ),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_000_000,
+      autoCompactThreshold: 400_000,
+    });
+    expect(
+      acpWithAutoCompactThreshold(
+        { usedTokens: 120_000, maxTokens: 1_000_000, autoCompactThreshold: 400_000 },
+        resolveAutoCompactThreshold(settings, kiroInstance, "fast-model", 1_000_000),
+      ),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_000_000,
     });
   });
 });

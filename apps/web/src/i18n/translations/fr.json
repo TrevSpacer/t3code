@@ -24015,5 +24015,33 @@
     ]
   ],
   "945d51eefb352167": "Un invité a envoyé un message à ce fil. Consultez-le avant de reporter le fil.",
-  "1e7db752035af50b": "Ce fil est encore en train de démarrer un tour. Réessayez une fois qu’il est en cours."
+  "1e7db752035af50b": "Ce fil est encore en train de démarrer un tour. Réessayez une fois qu’il est en cours.",
+  "66af678bcf2e79ea": "Règles de compactage automatique",
+  "a089a0cc9a5db160": "compactage automatique seuil tokens pourcentage modèle fournisseur fenêtre de contexte règles",
+  "8b3f4556a631c7aa": "% de la fenêtre",
+  "cc1f3595a24fc50a": "Désactivé (par défaut du fournisseur)",
+  "f17cb37a1cbb47fd": "Une règle existe déjà pour ce fournisseur et ce modèle.",
+  "0eb710d980e7673a": ["Vous pouvez configurer au maximum ", ["_gt_1"], " règles de compactage."],
+  "0f70a2c732f7c829": "Saisissez un identifiant de modèle ou sélectionnez Tous les modèles.",
+  "bf1c1bcd19a23133": [
+    "Saisissez un nombre entier entre ",
+    ["_gt_1"],
+    " et ",
+    ["_gt_2"],
+    " tokens."
+  ],
+  "e64c8fbde528bfbb": ["Saisissez un nombre entier entre ", ["_gt_1"], "% et ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Compacte automatiquement les conversations à un nombre de tokens ou à un pourcentage de la fenêtre de contexte du modèle. Les règles plus spécifiques (fournisseur + modèle) remplacent les règles plus larges, et Désactivé exempte un modèle des règles plus larges.",
+  "5aea34d6e453bfd3": "Effacer toutes les règles de compactage automatique",
+  "cb2443501424da0c": "Fournisseur de la règle",
+  "07acc1348cc226a4": "Modèle de la règle",
+  "3a6cc2ccead5e6d8": "Tous les modèles",
+  "6191ccd964d3013e": "Modèle personnalisé…",
+  "4910319e0efeba97": "ex. gemini-4-neon",
+  "2276d402ea6773e9": "Identifiant de modèle personnalisé",
+  "990be38814fed825": "Type de seuil de la règle",
+  "2a9173d5e5f486f2": "Seuil de tokens",
+  "30e9b7f9ae3a75eb": "Seuil de pourcentage de contexte",
+  "7df20d143cb88f8d": "Ajouter une règle",
+  "d1907243608a3221": "Supprimer la règle de compactage automatique"
 }

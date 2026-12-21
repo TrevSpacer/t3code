@@ -1,6 +1,7 @@
 import {
-  resolveAutoCompactThreshold,
+  resolveCompactionPolicy,
   resolveIdleCompaction,
+  type CompactionPolicySettings,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2ProviderTurnTokenUsage,
@@ -260,27 +261,44 @@ export function deriveLatestContextWindowSnapshot(
   return null;
 }
 
+export interface AutoCompactOverlayTarget {
+  readonly driver: OrchestrationV2ProviderThread["driver"];
+  readonly providerInstanceId: OrchestrationV2ProviderThread["providerInstanceId"];
+  readonly model?: string | null | undefined;
+  readonly supportsCompact?: boolean | undefined;
+}
+
 /**
- * Overlays the live Antigravity `autoCompactWindow` setting onto a derived context snapshot so
- * editing or clearing the threshold in Settings updates open threads immediately without waiting
- * for the next turn. Leaves all other drivers' provider-reported thresholds untouched.
+ * Overlays live `compactionRules` (and legacy Antigravity `autoCompactWindow`) onto a derived
+ * context snapshot so editing, toggling off, or removing a rule in Settings updates open threads'
+ * context bar tick and warning tone immediately without waiting for the next turn.
  */
 export function withConfiguredAutoCompactThreshold(
   snapshot: ContextWindowSnapshot | null,
-  providerThread:
-    | Pick<OrchestrationV2ProviderThread, "driver" | "providerInstanceId">
-    | null
-    | undefined,
-  settings: Pick<ServerSettings, "providerInstances"> | null | undefined,
+  providerThread: AutoCompactOverlayTarget | null | undefined,
+  settings: CompactionPolicySettings | null | undefined,
 ): ContextWindowSnapshot | null {
-  if (snapshot === null || providerThread?.driver !== "antigravity" || settings == null) {
+  if (
+    snapshot === null ||
+    providerThread == null ||
+    settings == null ||
+    providerThread.supportsCompact === false
+  ) {
     return snapshot;
   }
-  const configured = resolveAutoCompactThreshold(settings, providerThread.providerInstanceId);
-  const next =
-    configured !== undefined && (snapshot.maxTokens == null || configured < snapshot.maxTokens)
-      ? configured
-      : null;
+  const policy = resolveCompactionPolicy(settings, {
+    instanceId: providerThread.providerInstanceId,
+    model: providerThread.model,
+    maxTokens: snapshot.maxTokens,
+  });
+  let next: number | null;
+  if (policy.kind === "threshold") {
+    next = snapshot.maxTokens == null || policy.tokens < snapshot.maxTokens ? policy.tokens : null;
+  } else {
+    // Claude may carry its own native SDK threshold when no rule applies; other drivers only carry
+    // T3-configured thresholds, so clearing or exempting a rule clears the tick immediately.
+    next = providerThread.driver === "claudeAgent" ? (snapshot.autoCompactThreshold ?? null) : null;
+  }
   return snapshot.autoCompactThreshold === next
     ? snapshot
     : { ...snapshot, autoCompactThreshold: next };

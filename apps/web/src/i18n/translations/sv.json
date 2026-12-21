@@ -23740,5 +23740,27 @@
     ]
   ],
   "945d51eefb352167": "En gäst har skickat ett meddelande till tråden. Läs det innan du snoozar tråden.",
-  "1e7db752035af50b": "Tråden håller fortfarande på att starta en omgång. Försök igen när den körs."
+  "1e7db752035af50b": "Tråden håller fortfarande på att starta en omgång. Försök igen när den körs.",
+  "66af678bcf2e79ea": "Regler för autokomprimering",
+  "a089a0cc9a5db160": "auto komprimering tröskelvärde tokens procent modell leverantör kontextfönster regler",
+  "8b3f4556a631c7aa": "% av fönstret",
+  "cc1f3595a24fc50a": "Av (leverantörens standard)",
+  "f17cb37a1cbb47fd": "Det finns redan en regel för den leverantören och modellen.",
+  "0eb710d980e7673a": ["Du kan konfigurera högst ", ["_gt_1"], " komprimeringsregler."],
+  "0f70a2c732f7c829": "Ange en modellidentifierare eller välj Alla modeller.",
+  "bf1c1bcd19a23133": ["Ange ett heltal mellan ", ["_gt_1"], " och ", ["_gt_2"], " tokens."],
+  "e64c8fbde528bfbb": ["Ange ett heltal mellan ", ["_gt_1"], "% och ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Komprimera konversationer automatiskt vid ett antal tokens eller en procentandel av modellens kontextfönster. Mer specifika regler (leverantör + modell) åsidosätter bredare regler, och Av undantar en modell från bredare regler.",
+  "5aea34d6e453bfd3": "Rensa alla regler för autokomprimering",
+  "cb2443501424da0c": "Regelns leverantör",
+  "07acc1348cc226a4": "Regelns modell",
+  "3a6cc2ccead5e6d8": "Alla modeller",
+  "6191ccd964d3013e": "Anpassad modell…",
+  "4910319e0efeba97": "t.ex. gemini-4-neon",
+  "2276d402ea6773e9": "Anpassad modell-slug",
+  "990be38814fed825": "Regelns tröskeltyp",
+  "2a9173d5e5f486f2": "Tokentröskel",
+  "30e9b7f9ae3a75eb": "Procenttröskel för kontext",
+  "7df20d143cb88f8d": "Lägg till regel",
+  "d1907243608a3221": "Ta bort regel för autokomprimering"
 }

@@ -41,7 +41,6 @@ const runId = RunId.make("run-1");
 const instanceId = ProviderInstanceId.make("antigravity");
 const driver = ProviderDriverKind.make("antigravity");
 const providerThreadId = ProviderThreadId.make("provider-thread-1");
-const modelSelection = { instanceId, model: "gemini-4-neon" };
 
 function makeRecords(
   overrides: {
@@ -56,9 +55,15 @@ function makeRecords(
     readonly archivedAt?: DateTime.Utc | null;
     readonly settledAt?: DateTime.Utc | null;
     readonly threadModel?: string;
+    readonly runModel?: string;
+    readonly instanceId?: ProviderInstanceId;
+    readonly driver?: ProviderDriverKind;
     readonly pendingBackgroundTasks?: AutoCompactionRecords["providerThreads"][number]["pendingBackgroundTasks"];
   } = {},
 ): AutoCompactionRecords {
+  const effectiveInstanceId = overrides.instanceId ?? instanceId;
+  const effectiveDriver = overrides.driver ?? driver;
+  const effectiveRunModel = overrides.runModel ?? "gemini-4-neon";
   const messageId = MessageId.make("message-1");
   const nodeId = NodeId.make("root-node");
   const usedTokens = overrides.usedTokens === undefined ? 412_000 : overrides.usedTokens;
@@ -70,8 +75,11 @@ function makeRecords(
       title: "Antigravity thread",
       createdBy: "user",
       creationSource: "web",
-      providerInstanceId: instanceId,
-      modelSelection: { instanceId, model: overrides.threadModel ?? "gemini-4-neon" },
+      providerInstanceId: effectiveInstanceId,
+      modelSelection: {
+        instanceId: effectiveInstanceId,
+        model: overrides.threadModel ?? effectiveRunModel,
+      },
       runtimeMode: "full-access",
       interactionMode: "default",
       branch: null,
@@ -92,8 +100,8 @@ function makeRecords(
         id: runId,
         threadId,
         ordinal: 1,
-        providerInstanceId: instanceId,
-        modelSelection,
+        providerInstanceId: effectiveInstanceId,
+        modelSelection: { instanceId: effectiveInstanceId, model: effectiveRunModel },
         providerThreadId,
         userMessageId: messageId,
         rootNodeId: nodeId,
@@ -126,8 +134,8 @@ function makeRecords(
     providerThreads: [
       {
         id: providerThreadId,
-        driver,
-        providerInstanceId: instanceId,
+        driver: effectiveDriver,
+        providerInstanceId: effectiveInstanceId,
         providerSessionId: ProviderSessionId.make("session-1"),
         appThreadId: threadId,
         ownerNodeId: null,
@@ -155,8 +163,23 @@ function makeRecords(
 
 describe("autoCompactionTarget", () => {
   it("targets the completed run once context usage reaches threshold", () => {
-    expect(autoCompactionTarget(makeRecords({ usedTokens: 400_000 }), 400_000)).toEqual({ runId });
-    expect(autoCompactionTarget(makeRecords({ usedTokens: 412_000 }), 400_000)).toEqual({ runId });
+    expect(autoCompactionTarget(makeRecords({ usedTokens: 400_000 }), 400_000)).toEqual({
+      runId,
+      thresholdTokens: 400_000,
+    });
+    expect(autoCompactionTarget(makeRecords({ usedTokens: 412_000 }), 400_000)).toEqual({
+      runId,
+      thresholdTokens: 400_000,
+    });
+    expect(
+      autoCompactionTarget(
+        makeRecords({ usedTokens: 420_000, maxTokens: 1_000_000 }),
+        ({ maxTokens }) => (maxTokens === null ? undefined : Math.round(maxTokens * 0.4)),
+      ),
+    ).toEqual({
+      runId,
+      thresholdTokens: 400_000,
+    });
     expect(autoCompactionTarget(makeRecords({ usedTokens: 399_999 }), 400_000)).toBeNull();
     expect(autoCompactionTarget(makeRecords({ usedTokens: null }), 400_000)).toBeNull();
   });
@@ -258,10 +281,16 @@ describe("autoCompactionTarget", () => {
   });
 });
 
-function makeMockProviderRegistry(advertisesCompact: boolean) {
-  const snapshot: ServerProvider = {
+function makeMockProviderRegistry(
+  advertisesCompact: boolean,
+  target: { readonly instanceId: ProviderInstanceId; readonly driver: ProviderDriverKind } = {
     instanceId,
     driver,
+  },
+) {
+  const snapshot: ServerProvider = {
+    instanceId: target.instanceId,
+    driver: target.driver,
     enabled: true,
     installed: true,
     version: "1.6.0",
@@ -323,6 +352,8 @@ function seedEvents(data: AutoCompactionRecords): ReadonlyArray<OrchestrationV2D
 function makeRuntime(options: {
   readonly settings: Partial<Parameters<typeof ServerSettings.layerTest>[0]>;
   readonly advertisesCompact: boolean;
+  readonly instanceId?: ProviderInstanceId;
+  readonly driver?: ProviderDriverKind;
   readonly onDispatch?: (
     command: Extract<
       Parameters<Orchestrator.OrchestratorV2Shape["dispatch"]>[0],
@@ -330,9 +361,11 @@ function makeRuntime(options: {
     >,
   ) => void;
 }) {
+  const effectiveInstanceId = options.instanceId ?? instanceId;
+  const effectiveDriver = options.driver ?? driver;
   const adapter = {
-    instanceId,
-    driver,
+    instanceId: effectiveInstanceId,
+    driver: effectiveDriver,
     getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("no provider session expected"),
@@ -369,7 +402,10 @@ function makeRuntime(options: {
   return Layer.mergeAll(
     baseRuntime,
     ServerSettings.layerTest(options.settings),
-    makeMockProviderRegistry(options.advertisesCompact),
+    makeMockProviderRegistry(options.advertisesCompact, {
+      instanceId: effectiveInstanceId,
+      driver: effectiveDriver,
+    }),
     wrappedOrchestrator,
   );
 }
@@ -659,6 +695,170 @@ describe("AutoCompactionService", () => {
         }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
 
         expect(threadReads).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "fires for non-Antigravity providers (e.g. OpenCode) on a per-model percent rule and honors off exemptions",
+    () =>
+      Effect.gen(function* () {
+        const opencodeInstance = ProviderInstanceId.make("opencode");
+        const opencodeDriver = ProviderDriverKind.make("opencode");
+        const data = makeRecords({
+          instanceId: opencodeInstance,
+          driver: opencodeDriver,
+          runModel: "deepseek-r1",
+          usedTokens: 420_000,
+          maxTokens: 1_000_000,
+        });
+        const dispatched: Array<{ readonly text: string; readonly autoCompactThreshold?: number }> =
+          [];
+        const done = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                Deferred.doneUnsafe(done, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        const layer = makeRuntime({
+          instanceId: opencodeInstance,
+          driver: opencodeDriver,
+          advertisesCompact: true,
+          settings: {
+            providerInstances: {
+              [opencodeInstance]: { driver: opencodeDriver, enabled: true, config: {} },
+            },
+            compactionRules: [
+              {
+                id: "pct-opencode",
+                providerInstanceId: opencodeInstance,
+                model: "deepseek-r1",
+                threshold: { kind: "percent", percent: 40 },
+              },
+            ],
+          },
+          onDispatch: (cmd) => {
+            dispatched.push({
+              text: cmd.text,
+              ...(cmd.autoCompactThreshold === undefined
+                ? {}
+                : { autoCompactThreshold: cmd.autoCompactThreshold }),
+            });
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: seedEvents(data) });
+          const service = yield* AutoCompactionService.make;
+          yield* service.start();
+          yield* Effect.yieldNow;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e-done-opencode"),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: at(),
+                payload: data.runs[0]!,
+              },
+            ],
+          });
+          yield* Deferred.await(done);
+        }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+        expect(dispatched).toEqual([{ text: "/compact", autoCompactThreshold: 400_000 }]);
+      }),
+  );
+
+  it.effect(
+    "skips claudeAgent for native-covered thresholds (>= 67k) to prevent double-compaction, while covering sub-floor percent rules",
+    () =>
+      Effect.gen(function* () {
+        const claudeInstance = ProviderInstanceId.make("claudeAgent");
+        const claudeDriver = ProviderDriverKind.make("claudeAgent");
+
+        const runCase = (maxTokens: number, usedTokens: number, percent: number) =>
+          Effect.gen(function* () {
+            const data = makeRecords({
+              instanceId: claudeInstance,
+              driver: claudeDriver,
+              runModel: "claude-sonnet-4-6",
+              usedTokens,
+              maxTokens,
+            });
+            const dispatched: Array<number | undefined> = [];
+            const done = yield* Deferred.make<void>();
+            const tracer = Tracer.make({
+              span(options) {
+                const span = new Tracer.NativeSpan(options);
+                const end = span.end.bind(span);
+                span.end = (...args) => {
+                  end(...args);
+                  if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                    Deferred.doneUnsafe(done, Effect.void);
+                  }
+                };
+                return span;
+              },
+            });
+            const layer = makeRuntime({
+              instanceId: claudeInstance,
+              driver: claudeDriver,
+              advertisesCompact: true,
+              settings: {
+                providerInstances: {
+                  [claudeInstance]: { driver: claudeDriver, enabled: true, config: {} },
+                },
+                compactionRules: [
+                  {
+                    id: "claude-pct",
+                    providerInstanceId: claudeInstance,
+                    threshold: { kind: "percent", percent },
+                  },
+                ],
+              },
+              onDispatch: (cmd) => {
+                dispatched.push(cmd.autoCompactThreshold);
+              },
+            });
+
+            yield* Effect.gen(function* () {
+              const sink = yield* EventSink.EventSinkV2;
+              yield* sink.write({ events: seedEvents(data) });
+              const service = yield* AutoCompactionService.make;
+              yield* service.start();
+              yield* Effect.yieldNow;
+              yield* sink.write({
+                events: [
+                  {
+                    id: EventId.make("e-done-claude"),
+                    type: "run.updated",
+                    threadId,
+                    runId,
+                    occurredAt: at(),
+                    payload: data.runs[0]!,
+                  },
+                ],
+              });
+              yield* Deferred.await(done);
+            }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+            return dispatched;
+          });
+
+        // 40% of 1M = 400k (>= 67k): handled natively by ClaudeAdapter, so AutoCompactionService skips.
+        expect(yield* runCase(1_000_000, 420_000, 40)).toEqual([]);
+        // 20% of 200k = 40k (< 67k Claude native floor): AutoCompactionService dispatches turn-end /compact.
+        expect(yield* runCase(200_000, 45_000, 20)).toEqual([40_000]);
       }),
   );
 });

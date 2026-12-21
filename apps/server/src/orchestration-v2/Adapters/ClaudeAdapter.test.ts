@@ -102,6 +102,7 @@ import { resolveProviderCatalog } from "../../provider/ModelManifest.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
 import { withInlineContext } from "../ContextHandoffDelivery.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import * as ClaudeAdapter from "./ClaudeAdapter.ts";
 import {
   ClaudeSdkFrames,
@@ -11291,6 +11292,120 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           .flatMap((e) => (e.providerThread.goal != null ? [e.providerThread.goal] : []));
         assert.equal(goals.at(-1)?.status, "active");
       }).pipe(Effect.provide(layerAdapterTest)),
+    );
+
+    it.effect(
+      "applies per-model compactionRules to CLAUDE_CODE_AUTO_COMPACT_WINDOW with reserve parity and off exemption",
+      () =>
+        Effect.gen(function* () {
+          const claudeId = ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID;
+          // 400k rule -> 433k Claude SDK window so Claude compacts at 400k (window - 33k reserve).
+          assert.deepEqual(
+            ClaudeAdapter.resolveClaudeCompactionRuleWindow(
+              {
+                providerInstances: {},
+                compactionRules: [
+                  {
+                    id: "r-400k",
+                    providerInstanceId: claudeId,
+                    model: "claude-opus-4-7",
+                    threshold: { kind: "tokens", tokens: 400_000 },
+                  },
+                  {
+                    id: "r-off",
+                    providerInstanceId: claudeId,
+                    model: "claude-haiku-4-5",
+                    threshold: { kind: "off" },
+                  },
+                ],
+              },
+              claudeId,
+              "claude-opus-4-7",
+              1_000_000,
+            ),
+            { kind: "rule", window: "433000" },
+          );
+          // 40% on 1M window -> 400k threshold -> 433k window.
+          assert.deepEqual(
+            ClaudeAdapter.resolveClaudeCompactionRuleWindow(
+              {
+                providerInstances: {},
+                compactionRules: [{ id: "r-pct", threshold: { kind: "percent", percent: 40 } }],
+              },
+              claudeId,
+              "claude-opus-4-7",
+              1_000_000,
+            ),
+            { kind: "rule", window: "433000" },
+          );
+          // Explicit off returns kind: "off" to bypass instance autoCompactWindow.
+          assert.deepEqual(
+            ClaudeAdapter.resolveClaudeCompactionRuleWindow(
+              {
+                providerInstances: {},
+                compactionRules: [
+                  { id: "r-global", threshold: { kind: "tokens", tokens: 400_000 } },
+                  { id: "r-off", model: "claude-haiku-4-5", threshold: { kind: "off" } },
+                ],
+              },
+              claudeId,
+              "claude-haiku-4-5",
+              200_000,
+            ),
+            { kind: "off" },
+          );
+
+          const settingsLayer = Layer.merge(
+            layerAdapterTest,
+            ServerSettings.layerTest({
+              compactionRules: [
+                {
+                  id: "r-sonnet",
+                  providerInstanceId: claudeId,
+                  model: "claude-sonnet-4-6",
+                  threshold: { kind: "tokens", tokens: 120_000 },
+                },
+                {
+                  id: "r-haiku-off",
+                  providerInstanceId: claudeId,
+                  model: "claude-haiku-4-5-20251001",
+                  threshold: { kind: "off" },
+                },
+              ],
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const openedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+            const h = yield* makeClaudeHarness({
+              settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+              query: {
+                onOpen: (input) =>
+                  Effect.sync(() => {
+                    const settings = input.options.settings;
+                    openedEnvs.push(
+                      typeof settings === "object" && settings !== null
+                        ? (settings.env as Record<string, string | undefined> | undefined)
+                        : undefined,
+                    );
+                  }),
+              },
+            });
+            // First turn uses claude-sonnet-4-6 -> rule 120,000 + 33,000 reserve = "153000".
+            yield* h.startTurn("First turn");
+            yield* h.claude.emitAll([F.assistantText("Done"), F.result({ result: "Done" })]);
+            assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+            assert.equal(openedEnvs[0]?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "153000");
+
+            // Switching to exempted haiku restarts idle process with no CLAUDE_CODE_AUTO_COMPACT_WINDOW override.
+            yield* h.startTurn("Second turn", {
+              modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+            });
+            yield* h.claude.emitAll([F.assistantText("Done 2"), F.result({ result: "Done 2" })]);
+            assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+            assert.equal(openedEnvs[1]?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
+          }).pipe(Effect.provide(settingsLayer));
+        }),
     );
   });
 });

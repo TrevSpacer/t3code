@@ -1,5 +1,7 @@
 import {
   CommandId,
+  COMPACTION_RULE_MIN_TOKENS,
+  hasAnyCompactionRuleForInstance,
   IDLE_COMPACTION_TEXT,
   MessageId,
   resolveAutoCompactThreshold,
@@ -19,9 +21,13 @@ import { autoCompactionTarget } from "./AutoCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
+// Claude Code compacts 33,000 tokens below CLAUDE_CODE_AUTO_COMPACT_WINDOW (floor 100,000),
+// so Claude handles resolved thresholds >= 67,000 natively without turn-end /compact.
+const CLAUDE_NATIVE_MIN_AUTO_COMPACT_THRESHOLD = COMPACTION_RULE_MIN_TOKENS - 33_000;
+
 /**
- * Dispatches `/compact` at a safe turn boundary once a thread's latest context reading reaches the
- * configured provider-instance `autoCompactWindow` threshold (currently Antigravity). Runs right
+ * Dispatches `/compact` at a safe turn boundary once a thread's latest context reading reaches its
+ * resolved compaction threshold across `compactionRules` or legacy `autoCompactWindow`. Runs right
  * after turn completion while the prompt cache is warm and never mid-tool-loop.
  */
 export const make = Effect.gen(function* () {
@@ -36,13 +42,12 @@ export const make = Effect.gen(function* () {
       completedRun: { readonly id: RunId; readonly providerInstanceId: ProviderInstanceId },
     ) {
       const current = yield* settings.getSettings;
-      if (resolveAutoCompactThreshold(current, completedRun.providerInstanceId) === undefined) {
+      if (!hasAnyCompactionRuleForInstance(current, completedRun.providerInstanceId)) {
         return;
       }
       const thread = yield* projections.getThread(threadId);
-      const threshold = resolveAutoCompactThreshold(current, thread.providerInstanceId);
       if (
-        threshold === undefined ||
+        !hasAnyCompactionRuleForInstance(current, thread.providerInstanceId) ||
         !resolveProjectProviderInstanceEnabled(current, thread.projectId, thread.providerInstanceId)
       ) {
         return;
@@ -112,7 +117,22 @@ export const make = Effect.gen(function* () {
 
       const target = autoCompactionTarget(
         { ...records, messages, turnItems: mergedTurnItems },
-        threshold,
+        ({ maxTokens }) => {
+          const resolved = resolveAutoCompactThreshold(
+            current,
+            thread.providerInstanceId,
+            thread.modelSelection.model,
+            maxTokens,
+          );
+          if (resolved === undefined) return undefined;
+          if (
+            providerSnapshot.driver === "claudeAgent" &&
+            resolved >= CLAUDE_NATIVE_MIN_AUTO_COMPACT_THRESHOLD
+          ) {
+            return undefined;
+          }
+          return resolved;
+        },
       );
       if (target === null) return;
 
@@ -133,7 +153,7 @@ export const make = Effect.gen(function* () {
         attachments: [],
         createdBy: "agent",
         creationSource: "server",
-        autoCompactThreshold: threshold,
+        autoCompactThreshold: target.thresholdTokens,
         dispatchMode: { type: "start_immediately" },
       });
     },

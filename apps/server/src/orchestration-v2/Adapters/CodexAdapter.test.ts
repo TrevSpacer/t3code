@@ -7727,4 +7727,131 @@ describe("CodexAdapter file-change approval paths", () => {
         assert.equal(seen[4]?.kind, "file-read");
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
+
+  it.effect(
+    "passes model_auto_compact_token_limit from compactionRules, suppresses late background compaction, reloads on rule change, and stamps autoCompactThreshold",
+    () =>
+      Effect.gen(function* () {
+        const codexInstanceId = ProviderInstanceId.make("codex");
+        const customSettingsLayer = Layer.merge(
+          AdapterHarness.testLayer(),
+          ServerSettings.layerTest({
+            compactionRules: [
+              {
+                id: "codex-400k",
+                providerInstanceId: codexInstanceId,
+                threshold: { kind: "tokens", tokens: 400_000 },
+              },
+            ],
+          }),
+        );
+        yield* Effect.gen(function* () {
+          const settingsSvc = yield* ServerSettings.ServerSettingsService;
+          const usage = {
+            totalTokens: 120_000,
+            inputTokens: 110_000,
+            cachedInputTokens: 50_000,
+            outputTokens: 10_000,
+            reasoningOutputTokens: 0,
+          };
+          const { controller, thread, harness } = yield* openCodexHarness({
+            scenario: "codex-compaction-rules",
+            backgroundCompaction: Effect.succeed(true),
+            client: {
+              onTurnStart: ({ threadId, turnId, controller: ctrl }) =>
+                Effect.gen(function* () {
+                  yield* ctrl.emitNotification("thread/tokenUsage/updated", {
+                    threadId,
+                    turnId,
+                    tokenUsage: { total: usage, last: usage, modelContextWindow: 1_000_000 },
+                  });
+                  yield* ctrl.completeTurn({ threadId, turnId, status: "completed" });
+                }),
+            },
+          });
+          const startReq = controller.requests().find((r) => r.method === "thread/start")
+            ?.params as { readonly config?: Record<string, unknown> };
+          assert.equal(startReq.config?.["model_auto_compact_token_limit"], 400_000);
+          // Late background compaction (85% table) must be suppressed when an explicit limit is set.
+          assert.equal(startReq.config?.["features.async_compaction"], true);
+
+          // Emitted token usage carries the resolved autoCompactThreshold when below context window.
+          yield* thread.turn("First turn");
+          const usageUpdate = harness
+            .eventsOf("provider_turn.updated")
+            .findLast((event) => event.providerTurn.tokenUsage !== undefined);
+          assert.equal(usageUpdate?.providerTurn.tokenUsage?.autoCompactThreshold, 400_000);
+
+          // Updating the rule hot-reloads the Codex thread via thread/resume with the new limit.
+          yield* settingsSvc.updateSettings({
+            compactionRules: [
+              {
+                id: "codex-300k",
+                providerInstanceId: codexInstanceId,
+                threshold: { kind: "tokens", tokens: 300_000 },
+              },
+            ],
+          });
+          yield* thread.turn("Second turn");
+          const resumeReq = controller.requests().findLast((r) => r.method === "thread/resume")
+            ?.params as {
+            readonly config?: Record<string, unknown>;
+          };
+          assert.equal(resumeReq?.config?.["model_auto_compact_token_limit"], 300_000);
+        }).pipe(Effect.scoped, Effect.provide(customSettingsLayer));
+      }),
+  );
+
+  it.effect(
+    "resolves percentage compactionRules on Turn 2 via reported modelContextWindow without leaking across model switches",
+    () =>
+      Effect.gen(function* () {
+        const codexInstanceId = ProviderInstanceId.make("codex");
+        const pctSettingsLayer = Layer.merge(
+          AdapterHarness.testLayer(),
+          ServerSettings.layerTest({
+            compactionRules: [
+              {
+                id: "codex-pct-40",
+                providerInstanceId: codexInstanceId,
+                threshold: { kind: "percent", percent: 40 },
+              },
+            ],
+          }),
+        );
+        yield* Effect.gen(function* () {
+          const usage = {
+            totalTokens: 120_000,
+            inputTokens: 110_000,
+            cachedInputTokens: 50_000,
+            outputTokens: 10_000,
+            reasoningOutputTokens: 0,
+          };
+          const { controller, thread } = yield* openCodexHarness({
+            scenario: "codex-compaction-rules-pct",
+            backgroundCompaction: Effect.succeed(true),
+            client: {
+              onTurnStart: ({ threadId, turnId, controller: ctrl }) =>
+                Effect.gen(function* () {
+                  yield* ctrl.emitNotification("thread/tokenUsage/updated", {
+                    threadId,
+                    turnId,
+                    tokenUsage: { total: usage, last: usage, modelContextWindow: 1_000_000 },
+                  });
+                  yield* ctrl.completeTurn({ threadId, turnId, status: "completed" });
+                }),
+            },
+          });
+          // Turn 1 starts before modelContextWindow is known -> no limit yet, learns 1,000,000 during turn.
+          yield* thread.turn("Turn 1");
+          // Turn 2 must hot-reload via thread/resume with 40% of 1,000,000 = 400,000.
+          yield* thread.turn("Turn 2");
+          const resumeReq = controller.requests().findLast((r) => r.method === "thread/resume")
+            ?.params as {
+            readonly config?: Record<string, unknown>;
+          };
+          assert.equal(resumeReq?.config?.["model_auto_compact_token_limit"], 400_000);
+        }).pipe(Effect.scoped, Effect.provide(pctSettingsLayer));
+      }),
+  );
 });

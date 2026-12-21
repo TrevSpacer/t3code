@@ -80,6 +80,11 @@ describe("searchSettings", () => {
         scope: "environment-defaults",
       });
     }
+    expect(searchSettings("auto-compact rules")[0]).toMatchObject({
+      id: "compaction-rules",
+      to: "/settings/providers",
+      scope: "environment-defaults",
+    });
   });
 
   it("shows the Tools page in nav and search only when an environment has the Labs MCP gateway on", () => {

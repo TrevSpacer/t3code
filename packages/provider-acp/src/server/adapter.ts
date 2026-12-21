@@ -35,6 +35,7 @@ import {
   type ThreadId,
   isRuntimeModeAbove,
   parseGoalCommand,
+  resolveAutoCompactThreshold,
   type TurnTokenUsage,
 } from "@t3tools/contracts";
 import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
@@ -3869,10 +3870,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               ? flavor.getModelContextWindow?.(selection, setup)
               : undefined;
           const withMax = maxTokens === undefined ? usage : { ...usage, maxTokens };
-          if (selection === null || flavor.getAutoCompactThreshold === undefined) return withMax;
-          const threshold = yield* flavor
-            .getAutoCompactThreshold(selection, withMax)
-            .pipe(Effect.orElseSucceed(() => undefined));
+          if (selection === null) return withMax;
+          const threshold =
+            flavor.getAutoCompactThreshold !== undefined
+              ? yield* flavor
+                  .getAutoCompactThreshold(selection, withMax)
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              : yield* host.settings.get.pipe(
+                  Effect.map((current) =>
+                    resolveAutoCompactThreshold(
+                      current,
+                      options.instanceId,
+                      selection.model,
+                      withMax.maxTokens,
+                    ),
+                  ),
+                  Effect.orElseSucceed(() => undefined),
+                );
           return acpWithAutoCompactThreshold(withMax, threshold);
         });
         const publishProviderThreadState = Effect.fnUntraced(function* (

@@ -1889,7 +1889,19 @@ export default function ChatView(props: ChatViewProps) {
       activeThreadLiveTokenUsage,
       activeProviderThread,
     ),
-    activeProviderThread,
+    activeProviderThread === undefined
+      ? null
+      : {
+          driver: activeProviderThread.driver,
+          providerInstanceId: activeProviderThread.providerInstanceId,
+          model: activeUsageModel,
+          supportsCompact:
+            conversationProviderStatus === null
+              ? true
+              : conversationProviderStatus.slashCommands.some(
+                  (command) => command.name === "compact",
+                ),
+        },
     serverConfig?.settings,
   );
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(

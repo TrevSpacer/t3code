@@ -23599,5 +23599,27 @@
     ]
   ],
   "945d51eefb352167": "A guest sent this thread a message. Review it before snoozing the thread.",
-  "1e7db752035af50b": "This thread is still starting a turn. Try again once it's running."
+  "1e7db752035af50b": "This thread is still starting a turn. Try again once it's running.",
+  "66af678bcf2e79ea": "Auto-compact rules",
+  "a089a0cc9a5db160": "auto compact threshold tokens percent model provider context window rules",
+  "8b3f4556a631c7aa": "% of window",
+  "cc1f3595a24fc50a": "Off (provider default)",
+  "f17cb37a1cbb47fd": "A rule already exists for that provider and model.",
+  "0eb710d980e7673a": ["You can configure at most ", ["_gt_1"], " compaction rules."],
+  "0f70a2c732f7c829": "Enter a model identifier or select All models.",
+  "bf1c1bcd19a23133": ["Enter a whole number between ", ["_gt_1"], " and ", ["_gt_2"], " tokens."],
+  "e64c8fbde528bfbb": ["Enter a whole number between ", ["_gt_1"], "% and ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Automatically compact conversations at a token count or percentage of the model's context window. More specific rules (provider + model) override broader rules, and Off exempts a model from broader rules.",
+  "5aea34d6e453bfd3": "Clear all auto-compact rules",
+  "cb2443501424da0c": "Rule provider",
+  "07acc1348cc226a4": "Rule model",
+  "3a6cc2ccead5e6d8": "All models",
+  "6191ccd964d3013e": "Custom model…",
+  "4910319e0efeba97": "e.g. gemini-4-neon",
+  "2276d402ea6773e9": "Custom model slug",
+  "990be38814fed825": "Rule threshold type",
+  "2a9173d5e5f486f2": "Token threshold",
+  "30e9b7f9ae3a75eb": "Context percentage threshold",
+  "7df20d143cb88f8d": "Add rule",
+  "d1907243608a3221": "Remove auto-compact rule"
 }

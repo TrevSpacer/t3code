@@ -23907,5 +23907,33 @@
     ]
   ],
   "945d51eefb352167": "Un invitado envió un mensaje a este hilo. Revísalo antes de posponer el hilo.",
-  "1e7db752035af50b": "Este hilo aún está iniciando un turno. Vuelve a intentarlo cuando esté en ejecución."
+  "1e7db752035af50b": "Este hilo aún está iniciando un turno. Vuelve a intentarlo cuando esté en ejecución.",
+  "66af678bcf2e79ea": "Reglas de compactación automática",
+  "a089a0cc9a5db160": "compactación automática umbral tokens porcentaje modelo proveedor ventana de contexto reglas",
+  "8b3f4556a631c7aa": "% de la ventana",
+  "cc1f3595a24fc50a": "Desactivado (predeterminado del proveedor)",
+  "f17cb37a1cbb47fd": "Ya existe una regla para ese proveedor y modelo.",
+  "0eb710d980e7673a": ["Puedes configurar como máximo ", ["_gt_1"], " reglas de compactación."],
+  "0f70a2c732f7c829": "Introduce un identificador de modelo o selecciona Todos los modelos.",
+  "bf1c1bcd19a23133": [
+    "Introduce un número entero entre ",
+    ["_gt_1"],
+    " y ",
+    ["_gt_2"],
+    " tokens."
+  ],
+  "e64c8fbde528bfbb": ["Introduce un número entero entre ", ["_gt_1"], "% y ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Compacta conversaciones automáticamente al alcanzar una cantidad de tokens o un porcentaje de la ventana de contexto del modelo. Las reglas más específicas (proveedor + modelo) prevalecen sobre las más generales, y Desactivado exime a un modelo de las reglas generales.",
+  "5aea34d6e453bfd3": "Borrar todas las reglas de compactación automática",
+  "cb2443501424da0c": "Proveedor de la regla",
+  "07acc1348cc226a4": "Modelo de la regla",
+  "3a6cc2ccead5e6d8": "Todos los modelos",
+  "6191ccd964d3013e": "Modelo personalizado…",
+  "4910319e0efeba97": "p. ej., gemini-4-neon",
+  "2276d402ea6773e9": "Identificador de modelo personalizado",
+  "990be38814fed825": "Tipo de umbral de la regla",
+  "2a9173d5e5f486f2": "Umbral de tokens",
+  "30e9b7f9ae3a75eb": "Umbral porcentual de contexto",
+  "7df20d143cb88f8d": "Añadir regla",
+  "d1907243608a3221": "Eliminar regla de compactación automática"
 }

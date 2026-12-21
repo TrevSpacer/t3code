@@ -12,9 +12,13 @@ import {
   AntigravitySettings,
   ClientSettingsSchema,
   ClaudeSettings,
+  COMPACTION_RULES_MAX_COUNT,
+  type CompactionRule,
   DEFAULT_SERVER_SETTINGS,
+  hasAnyCompactionRuleForInstance,
   requiredScopesForProjectMutation,
   resolveAutoCompactThreshold,
+  resolveCompactionPolicy,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -447,5 +451,251 @@ describe("AntigravitySettings autoCompactWindow", () => {
       ),
     ).toBeUndefined();
     expect(resolveAutoCompactThreshold({ providerInstances: {} }, instanceId)).toBeUndefined();
+  });
+});
+
+describe("compactionRules schema and resolveCompactionPolicy", () => {
+  const antigravity = ProviderInstanceId.make("antigravity");
+  const claude = ProviderInstanceId.make("claudeAgent");
+  const codex = ProviderInstanceId.make("codex");
+
+  it("defaults compactionRules to [] and drops malformed entries resiliently on decode", () => {
+    expect(DEFAULT_SERVER_SETTINGS.compactionRules).toEqual([]);
+    const decoded = decodeServerSettings({
+      compactionRules: [
+        { id: "r-valid-tokens", threshold: { kind: "tokens", tokens: 400_000 } },
+        { id: "r-bad-tokens", threshold: { kind: "tokens", tokens: 50_000 } },
+        { id: "r-bad-pct", threshold: { kind: "percent", percent: 99 } },
+        { id: "", threshold: { kind: "off" } },
+        "not-an-object",
+        {
+          id: "r-valid-pct",
+          providerInstanceId: "codex",
+          model: "gpt-5.4",
+          threshold: { kind: "percent", percent: 40 },
+        },
+        {
+          id: "r-valid-off",
+          model: "gemini-2.5-flash",
+          threshold: { kind: "off" },
+        },
+      ],
+    });
+    expect(decoded.compactionRules).toEqual([
+      { id: "r-valid-tokens", threshold: { kind: "tokens", tokens: 400_000 } },
+      {
+        id: "r-valid-pct",
+        providerInstanceId: codex,
+        model: "gpt-5.4",
+        threshold: { kind: "percent", percent: 40 },
+      },
+      { id: "r-valid-off", model: "gemini-2.5-flash", threshold: { kind: "off" } },
+    ]);
+
+    const overCap = Array.from({ length: COMPACTION_RULES_MAX_COUNT + 5 }, (_, index) => ({
+      id: `rule-${index}`,
+      threshold: { kind: "tokens", tokens: 400_000 },
+    }));
+    expect(decodeServerSettings({ compactionRules: overCap }).compactionRules).toHaveLength(
+      COMPACTION_RULES_MAX_COUNT,
+    );
+
+    expect(() =>
+      decodeServerSettingsPatch({
+        compactionRules: [{ id: "bad", threshold: { kind: "tokens", tokens: 10_000 } }],
+      }),
+    ).toThrow();
+  });
+
+  it("applies 4-tier specificity: instance+model > model > instance > global > legacy > default", () => {
+    const rules: ReadonlyArray<CompactionRule> = [
+      { id: "global", threshold: { kind: "tokens", tokens: 500_000 } },
+      {
+        id: "inst",
+        providerInstanceId: antigravity,
+        threshold: { kind: "tokens", tokens: 400_000 },
+      },
+      { id: "model", model: "Gemini-3-Pro", threshold: { kind: "tokens", tokens: 350_000 } },
+      {
+        id: "inst-model",
+        providerInstanceId: antigravity,
+        model: "gemini-3-pro",
+        threshold: { kind: "tokens", tokens: 300_000 },
+      },
+    ];
+    const settings = {
+      providerInstances: {
+        [antigravity]: {
+          driver: ProviderDriverKind.make("antigravity"),
+          config: { autoCompactWindow: "450000" },
+        },
+      },
+      compactionRules: rules,
+    };
+
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: antigravity,
+        model: "  GEMINI-3-PRO ",
+        maxTokens: 1_048_576,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 300_000, source: "rule", ruleId: "inst-model" });
+
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: codex,
+        model: "gemini-3-pro",
+        maxTokens: 1_048_576,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 350_000, source: "rule", ruleId: "model" });
+
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: antigravity,
+        model: "other-model",
+        maxTokens: 1_048_576,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 400_000, source: "rule", ruleId: "inst" });
+
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: claude,
+        model: "claude-opus-4-7",
+        maxTokens: 1_000_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 500_000, source: "rule", ruleId: "global" });
+
+    // Falls back to legacy Antigravity autoCompactWindow when no rule matches.
+    expect(
+      resolveCompactionPolicy(
+        { providerInstances: settings.providerInstances, compactionRules: [] },
+        { instanceId: antigravity, model: "other-model", maxTokens: 1_048_576 },
+      ),
+    ).toEqual({ kind: "threshold", tokens: 450_000, source: "instance_window" });
+  });
+
+  it("computes percentage thresholds, guards unknown maxTokens and ceiling >= maxTokens, and honors off exemptions", () => {
+    const settings = {
+      providerInstances: {
+        [antigravity]: {
+          driver: ProviderDriverKind.make("antigravity"),
+          config: { autoCompactWindow: "400000" },
+        },
+      },
+      compactionRules: [
+        { id: "pct-global", threshold: { kind: "percent", percent: 40 } },
+        { id: "off-exempt", model: "claude-haiku-4-5", threshold: { kind: "off" } },
+        {
+          id: "fixed-400k",
+          providerInstanceId: codex,
+          threshold: { kind: "tokens", tokens: 400_000 },
+        },
+      ] satisfies ReadonlyArray<CompactionRule>,
+    };
+
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: claude,
+        model: "claude-opus-4-7",
+        maxTokens: 1_000_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 400_000, source: "rule", ruleId: "pct-global" });
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: claude,
+        model: "claude-sonnet-4-6",
+        maxTokens: 200_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 80_000, source: "rule", ruleId: "pct-global" });
+
+    // Unknown maxTokens for percent rule returns default (never guesses).
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: claude,
+        model: "claude-sonnet-4-6",
+        maxTokens: null,
+      }),
+    ).toEqual({ kind: "default" });
+
+    // Fixed 400k threshold >= 200k or 400k model window returns default (ceiling guard).
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: codex,
+        model: "gpt-mini",
+        maxTokens: 200_000,
+      }),
+    ).toEqual({ kind: "default" });
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: codex,
+        model: "gpt-5.4",
+        maxTokens: 400_000,
+      }),
+    ).toEqual({ kind: "default" });
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: codex,
+        model: "gpt-5.4",
+        maxTokens: 1_000_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 400_000, source: "rule", ruleId: "fixed-400k" });
+
+    // Explicit off exempts the model from both global rules and legacy autoCompactWindow.
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: antigravity,
+        model: "claude-haiku-4-5",
+        maxTokens: 1_048_576,
+      }),
+    ).toEqual({ kind: "off", ruleId: "off-exempt" });
+    expect(
+      resolveAutoCompactThreshold(settings, antigravity, "claude-haiku-4-5", 1_048_576),
+    ).toBeUndefined();
+  });
+
+  it("reports hasAnyCompactionRuleForInstance in O(1) for unrelated vs matching instances", () => {
+    expect(
+      hasAnyCompactionRuleForInstance({ providerInstances: {}, compactionRules: [] }, codex),
+    ).toBe(false);
+    expect(
+      hasAnyCompactionRuleForInstance(
+        {
+          providerInstances: {},
+          compactionRules: [
+            {
+              id: "r1",
+              providerInstanceId: antigravity,
+              threshold: { kind: "tokens", tokens: 400_000 },
+            },
+          ],
+        },
+        codex,
+      ),
+    ).toBe(false);
+    expect(
+      hasAnyCompactionRuleForInstance(
+        {
+          providerInstances: {},
+          compactionRules: [
+            { id: "r1", model: "gpt-5.4", threshold: { kind: "tokens", tokens: 400_000 } },
+          ],
+        },
+        codex,
+      ),
+    ).toBe(true);
+    expect(
+      hasAnyCompactionRuleForInstance(
+        {
+          providerInstances: {
+            [antigravity]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              config: { autoCompactWindow: "400000" },
+            },
+          },
+          compactionRules: [],
+        },
+        antigravity,
+      ),
+    ).toBe(true);
   });
 });

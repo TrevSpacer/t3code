@@ -23916,5 +23916,27 @@
     ]
   ],
   "945d51eefb352167": "Um convidado enviou uma mensagem para esta thread. Revise-a antes de adiar a thread.",
-  "1e7db752035af50b": "Esta thread ainda está iniciando um turno. Tente novamente quando ela estiver em execução."
+  "1e7db752035af50b": "Esta thread ainda está iniciando um turno. Tente novamente quando ela estiver em execução.",
+  "66af678bcf2e79ea": "Regras de compactação automática",
+  "a089a0cc9a5db160": "compactação automática limite tokens porcentagem modelo provedor janela de contexto regras",
+  "8b3f4556a631c7aa": "% da janela",
+  "cc1f3595a24fc50a": "Desativado (padrão do provedor)",
+  "f17cb37a1cbb47fd": "Já existe uma regra para esse provedor e modelo.",
+  "0eb710d980e7673a": ["Você pode configurar no máximo ", ["_gt_1"], " regras de compactação."],
+  "0f70a2c732f7c829": "Digite um identificador de modelo ou selecione Todos os modelos.",
+  "bf1c1bcd19a23133": ["Digite um número inteiro entre ", ["_gt_1"], " e ", ["_gt_2"], " tokens."],
+  "e64c8fbde528bfbb": ["Digite um número inteiro entre ", ["_gt_1"], "% e ", ["_gt_2"], "%."],
+  "c35a7e791368a9f9": "Compacta conversas automaticamente ao atingir uma contagem de tokens ou porcentagem da janela de contexto do modelo. Regras mais específicas (provedor + modelo) substituem regras mais amplas, e Desativado isenta um modelo de regras mais amplas.",
+  "5aea34d6e453bfd3": "Limpar todas as regras de compactação automática",
+  "cb2443501424da0c": "Provedor da regra",
+  "07acc1348cc226a4": "Modelo da regra",
+  "3a6cc2ccead5e6d8": "Todos os modelos",
+  "6191ccd964d3013e": "Modelo personalizado…",
+  "4910319e0efeba97": "ex.: gemini-4-neon",
+  "2276d402ea6773e9": "Identificador do modelo personalizado",
+  "990be38814fed825": "Tipo de limite da regra",
+  "2a9173d5e5f486f2": "Limite de tokens",
+  "30e9b7f9ae3a75eb": "Limite percentual do contexto",
+  "7df20d143cb88f8d": "Adicionar regra",
+  "d1907243608a3221": "Remover regra de compactação automática"
 }
