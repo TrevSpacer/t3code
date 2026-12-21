@@ -11407,5 +11407,72 @@ describe("ClaudeAdapter subagents, workflows & native goals", () => {
           }).pipe(Effect.provide(settingsLayer));
         }),
     );
+
+    it.effect(
+      "reads live providerInstances.claudeAgent.config.autoCompactWindow updates without recreating the adapter",
+      () =>
+        Effect.gen(function* () {
+          const claudeId = ClaudeAdapter.CLAUDE_DEFAULT_INSTANCE_ID;
+          const settingsLayer = Layer.merge(
+            layerAdapterTest,
+            ServerSettings.layerTest({
+              providerInstances: {
+                [claudeId]: {
+                  driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                  config: { autoCompactWindow: "300000" },
+                },
+              },
+            }),
+          );
+
+          yield* Effect.gen(function* () {
+            const serverSettings = yield* ServerSettings.ServerSettingsService;
+            const openedEnvs: Array<Record<string, string | undefined> | undefined> = [];
+            const h = yield* makeClaudeHarness({
+              settings: AUTO_COMPACT_CLAUDE_SETTINGS,
+              query: {
+                onOpen: (input) =>
+                  Effect.sync(() => {
+                    const settings = input.options.settings;
+                    openedEnvs.push(
+                      typeof settings === "object" && settings !== null
+                        ? (settings.env as Record<string, string | undefined> | undefined)
+                        : undefined,
+                    );
+                  }),
+              },
+            });
+
+            yield* h.startTurn("Turn 1");
+            yield* h.claude.emitAll([F.assistantText("Done 1"), F.result({ result: "Done 1" })]);
+            assert.equal((yield* h.awaitTerminal(1)).status, "completed");
+            assert.equal(openedEnvs[0]?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "300000");
+
+            // Edit autoCompactWindow live on the Claude provider card -> next idle turn picks up 450000.
+            yield* serverSettings.updateProviderInstance({
+              operation: "upsert",
+              instanceId: claudeId,
+              instance: {
+                driver: ClaudeAdapter.CLAUDE_PROVIDER,
+                config: { autoCompactWindow: "450000" },
+              },
+            });
+            yield* h.startTurn("Turn 2");
+            yield* h.claude.emitAll([F.assistantText("Done 2"), F.result({ result: "Done 2" })]);
+            assert.equal((yield* h.awaitTerminal(2)).status, "completed");
+            assert.equal(openedEnvs[1]?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "450000");
+
+            // Clearing/resetting the instance removes CLAUDE_CODE_AUTO_COMPACT_WINDOW on the next idle turn.
+            yield* serverSettings.updateProviderInstance({
+              operation: "remove",
+              instanceId: claudeId,
+            });
+            yield* h.startTurn("Turn 3");
+            yield* h.claude.emitAll([F.assistantText("Done 3"), F.result({ result: "Done 3" })]);
+            assert.equal((yield* h.awaitTerminal(3)).status, "completed");
+            assert.equal(openedEnvs[2]?.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
+          }).pipe(Effect.provide(settingsLayer));
+        }),
+    );
   });
 });

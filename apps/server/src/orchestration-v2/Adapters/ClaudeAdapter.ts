@@ -4228,6 +4228,7 @@ const decodeClaudeCompactSettings = Schema.decodeUnknownOption(
   ),
 );
 const decodeClaudeCompactWindow = Schema.decodeUnknownOption(Schema.Int);
+const decodeClaudeSettingsOption = Schema.decodeUnknownOption(ClaudeSettings);
 // Claude Code reads token-count env values like "400k" or "1M": trimmed, optional k/m multiplier.
 const parseClaudeEnvTokenCount = (value: string) => {
   const trimmed = value.trim();
@@ -6753,32 +6754,44 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
     Effect.provideService(Path.Path, path),
   );
 
-  const readClaudeRuleWindow = (modelSelection: ModelSelection, catalog = modelCatalog) =>
+  const readLiveClaudeCompaction = (modelSelection: ModelSelection, catalog = modelCatalog) =>
     Option.isNone(serverSettings)
-      ? Effect.succeed({ kind: "default" } as const)
+      ? Effect.succeed({
+          rule: { kind: "default" } as const,
+          instanceWindow: adapterOptions.settings.autoCompactWindow,
+        })
       : serverSettings.value.getSettings.pipe(
-          Effect.map((current) =>
-            resolveClaudeCompactionRuleWindow(
-              current,
-              adapterOptions.instanceId,
-              modelSelection.model,
-              claudeContextWindow(modelSelection, catalog),
-            ),
-          ),
-          Effect.orElseSucceed(() => ({ kind: "default" }) as const),
+          Effect.map((current) => {
+            const instance = Object.hasOwn(current.providerInstances, adapterOptions.instanceId)
+              ? current.providerInstances[adapterOptions.instanceId]
+              : undefined;
+            const instanceWindow = decodeClaudeSettingsOption(instance?.config ?? {}).pipe(
+              Option.map((config) => config.autoCompactWindow),
+              Option.getOrElse(() => ""),
+            );
+            return {
+              rule: resolveClaudeCompactionRuleWindow(
+                current,
+                adapterOptions.instanceId,
+                modelSelection.model,
+                claudeContextWindow(modelSelection, catalog),
+              ),
+              instanceWindow,
+            };
+          }),
+          Effect.orElseSucceed(() => ({
+            rule: { kind: "default" } as const,
+            instanceWindow: adapterOptions.settings.autoCompactWindow,
+          })),
         );
 
   const effectiveQueryAutoCompactWindow = (
     modelSelection: ModelSelection,
     catalog = modelCatalog,
   ) =>
-    readClaudeRuleWindow(modelSelection, catalog).pipe(
-      Effect.map((rule) =>
-        rule.kind === "rule"
-          ? rule.window
-          : rule.kind === "off"
-            ? ""
-            : adapterOptions.settings.autoCompactWindow,
+    readLiveClaudeCompaction(modelSelection, catalog).pipe(
+      Effect.map(({ rule, instanceWindow }) =>
+        rule.kind === "rule" ? rule.window : rule.kind === "off" ? "" : instanceWindow,
       ),
     );
 
@@ -6816,10 +6829,12 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
       (entry) => typeof entry?.autoCompactEnabled === "boolean",
     );
     if (explicitEnabled?.autoCompactEnabled === false) return "";
-    const ruleWindow = yield* readClaudeRuleWindow(modelSelection, catalog);
+    const { rule: ruleWindow, instanceWindow } = yield* readLiveClaudeCompaction(
+      modelSelection,
+      catalog,
+    );
     if (ruleWindow.kind === "rule") return ruleWindow.window;
-    if (ruleWindow.kind === "default" && adapterOptions.settings.autoCompactWindow !== "")
-      return adapterOptions.settings.autoCompactWindow;
+    if (ruleWindow.kind === "default" && instanceWindow !== "") return instanceWindow;
     const validWindow = (value: unknown) => {
       const selected = Option.getOrUndefined(decodeClaudeCompactWindow(value));
       return typeof selected === "number" && selected >= 100_000 && selected <= 1_000_000

@@ -468,6 +468,127 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "keeps live instances running when live-read compaction config changes on antigravity or claudeAgent",
+    () =>
+      Effect.gen(function* () {
+        let antigravityCreates = 0;
+        let antigravityCloses = 0;
+        const antigravityKind = ProviderDriverKind.make("antigravity");
+        const fakeAntigravityDriver: AnyProviderDriver = {
+          driverKind: antigravityKind,
+          metadata: { displayName: "Antigravity" },
+          configSchema: Schema.Unknown,
+          defaultConfig: () => ({}),
+          create: (input) =>
+            Effect.gen(function* () {
+              antigravityCreates++;
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  antigravityCloses++;
+                }),
+              );
+              return {
+                instanceId: input.instanceId,
+                driverKind: antigravityKind,
+                enabled: input.enabled,
+                snapshot: {
+                  getSnapshot: Effect.die("unused"),
+                  refresh: Effect.die("unused"),
+                  streamChanges: Effect.die("unused") as never,
+                },
+                orchestrationAdapter: {
+                  openSession: () => Effect.never,
+                },
+              } as unknown as ProviderInstance;
+            }),
+        };
+
+        let claudeCloses = 0;
+        const trackedClaudeDriver: typeof ClaudeDriver = {
+          ...ClaudeDriver,
+          create: (input) =>
+            Effect.gen(function* () {
+              const instance = yield* ClaudeDriver.create(input);
+              yield* Effect.addFinalizer(() =>
+                Effect.sync(() => {
+                  claudeCloses++;
+                }),
+              );
+              return instance;
+            }),
+        };
+
+        const agId = ProviderInstanceId.make("antigravity");
+        const claudeId = ProviderInstanceId.make("claudeAgent");
+        const initialAg: ProviderInstanceConfig = { driver: antigravityKind, enabled: true };
+        const initialClaude: ProviderInstanceConfig = {
+          driver: ClaudeDriver.driverKind,
+          enabled: false,
+          config: makeClaudeConfig({ autoCompactWindow: "300000", idleCompaction: "default" }),
+        };
+
+        const { registry, mutator } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
+          drivers: [fakeAntigravityDriver, trackedClaudeDriver],
+          configMap: { [agId]: initialAg, [claudeId]: initialClaude },
+        });
+
+        const agInstance = yield* registry.getInstance(agId);
+        const claudeInstance = yield* registry.getInstance(claudeId);
+        const agRetired = yield* agInstance!.orchestrationAdapter.retired!.pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        const claudeRetired = yield* claudeInstance!.orchestrationAdapter.retired!.pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+
+        // Implicit default -> explicit autoCompactWindow -> updated -> cleared: never retires.
+        yield* mutator.reconcile({
+          [agId]: { ...initialAg, config: { autoCompactWindow: "400000" } },
+          [claudeId]: {
+            ...initialClaude,
+            config: makeClaudeConfig({ autoCompactWindow: "450000", idleCompaction: "onReturn" }),
+          },
+        });
+        yield* mutator.reconcile({
+          [agId]: { ...initialAg, config: { autoCompactWindow: "500000" } },
+          [claudeId]: {
+            ...initialClaude,
+            config: makeClaudeConfig({ autoCompactWindow: "", idleCompaction: "off" }),
+          },
+        });
+        yield* mutator.reconcile({
+          [agId]: initialAg,
+          [claudeId]: {
+            ...initialClaude,
+            config: makeClaudeConfig({ autoCompactWindow: "", idleCompaction: "default" }),
+          },
+        });
+
+        expect(antigravityCreates).toBe(1);
+        expect(antigravityCloses).toBe(0);
+        expect(claudeCloses).toBe(0);
+        expect(yield* registry.getInstance(agId)).toBe(agInstance);
+        expect(yield* registry.getInstance(claudeId)).toBe(claudeInstance);
+        expect(agRetired.pollUnsafe()).toBeUndefined();
+        expect(claudeRetired.pollUnsafe()).toBeUndefined();
+
+        // Real runtime edits still retire and rebuild both instances.
+        yield* mutator.reconcile({
+          [agId]: { ...initialAg, config: { authMethod: "gemini-api-key" } },
+          [claudeId]: {
+            ...initialClaude,
+            config: makeClaudeConfig({ launchArgs: "--chrome" }),
+          },
+        });
+        yield* Fiber.join(agRetired);
+        yield* Fiber.join(claudeRetired);
+        expect(antigravityCreates).toBe(2);
+        expect(antigravityCloses).toBe(1);
+        expect(claudeCloses).toBe(1);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect("lists a blocked driver's instances as unavailable without running them", () =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("codex");

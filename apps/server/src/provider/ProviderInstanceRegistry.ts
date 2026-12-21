@@ -74,14 +74,42 @@ interface RegistryState {
 const entryEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(a, b);
 
+// Config fields read live from ServerSettings by adapters/compaction services; editing them
+// must not tear down open sessions on the running instance.
+const LIVE_READ_CONFIG_KEYS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  antigravity: ["autoCompactWindow"],
+  claudeAgent: ["autoCompactWindow", "idleCompaction"],
+};
+
+const withoutLiveConfig = (driver: ProviderDriverKind, config: unknown): unknown => {
+  const keys = LIVE_READ_CONFIG_KEYS[driver];
+  if (keys === undefined) return config;
+  // The first live-read field edit turns an implicit default instance into an explicit config.
+  if (config == null) return {};
+  if (typeof config !== "object" || Array.isArray(config)) return config;
+  const record = config as Record<string, unknown>;
+  let stripped: Record<string, unknown> | undefined;
+  for (const key of keys) {
+    if (Object.hasOwn(record, key)) {
+      if (stripped === undefined) stripped = { ...record };
+      delete stripped[key];
+    }
+  }
+  return stripped ?? record;
+};
+
 const withoutPresentation = ({
   displayName: _displayName,
   accentColor: _accentColor,
   usageAccess: _usageAccess,
+  config,
   ...runtime
-}: ProviderInstanceConfig) => runtime;
+}: ProviderInstanceConfig) => {
+  const normalizedConfig = withoutLiveConfig(runtime.driver, config);
+  return normalizedConfig === undefined ? runtime : { ...runtime, config: normalizedConfig };
+};
 
-// Labels and the usage access grant must not stop the instance's sessions; drivers read the grant live.
+// Labels, usage access, and live-read compaction fields must not stop the instance's sessions.
 const runtimeEqual = (a: ProviderInstanceConfig, b: ProviderInstanceConfig): boolean =>
   Equal.equals(withoutPresentation(a), withoutPresentation(b));
 
@@ -614,7 +642,13 @@ const makeReconcile = <R>(input: {
           } else {
             existing.setPresentation(entry);
             builtEntries.set(instanceId, { ...existing, entry });
-            presentationChanged = true;
+            if (
+              existing.entry.displayName !== entry.displayName ||
+              existing.entry.accentColor !== entry.accentColor ||
+              existing.entry.usageAccess !== entry.usageAccess
+            ) {
+              presentationChanged = true;
+            }
             if (existing.entry.usageAccess !== entry.usageAccess) {
               const { snapshot } = existing.instance;
               // The user changed access, so read now instead of waiting out a provider's interval.
