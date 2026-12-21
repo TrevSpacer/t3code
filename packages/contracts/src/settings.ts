@@ -1496,6 +1496,7 @@ export const COMPACTION_RULE_MAX_TOKENS = 1_000_000;
 export const COMPACTION_RULE_MIN_PERCENT = 10;
 export const COMPACTION_RULE_MAX_PERCENT = 95;
 export const COMPACTION_RULES_MAX_COUNT = 64;
+export const COMPACTION_RULE_MAX_MODELS = 64;
 
 export const CompactionRuleThreshold = Schema.Union([
   Schema.Struct({
@@ -1526,6 +1527,12 @@ export const CompactionRule = Schema.Struct({
   id: TrimmedNonEmptyString,
   providerInstanceId: Schema.optionalKey(ProviderInstanceId),
   model: Schema.optionalKey(TrimmedNonEmptyString),
+  models: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(COMPACTION_RULE_MAX_MODELS),
+    ),
+  ),
   threshold: CompactionRuleThreshold,
 });
 export type CompactionRule = typeof CompactionRule.Type;
@@ -2302,6 +2309,28 @@ function normalizeCompactionModel(model: string | null | undefined): string | un
   return trimmed.length > 0 ? trimmed.toLowerCase() : undefined;
 }
 
+/** Canonical list of model slugs targeted by a rule (empty = applies to all models in scope). */
+export function compactionRuleModels(
+  rule: Pick<CompactionRule, "model" | "models">,
+): ReadonlyArray<string> {
+  const result: Array<string> = [];
+  const seen = new Set<string>();
+  const push = (raw: string | undefined) => {
+    if (raw === undefined) return;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    result.push(trimmed);
+  };
+  if (rule.models !== undefined) {
+    for (const model of rule.models) push(model);
+  }
+  push(rule.model);
+  return result;
+}
+
 function resolveLegacyAntigravityWindow(
   settings: CompactionPolicySettings,
   instanceId: ProviderInstanceId,
@@ -2343,21 +2372,20 @@ export const resolveCompactionPolicy = (
   let matched: CompactionRule | undefined;
   let matchedTier = 0; // 4 = instance+model, 3 = model, 2 = instance, 1 = global
   for (const rule of settings.compactionRules ?? []) {
-    const ruleModel = normalizeCompactionModel(rule.model);
     if (rule.providerInstanceId !== undefined && rule.providerInstanceId !== target.instanceId) {
       continue;
     }
-    if (ruleModel !== undefined && ruleModel !== normalizedModel) {
-      continue;
+    const targetedModels = compactionRuleModels(rule);
+    const hasModels = targetedModels.length > 0;
+    if (hasModels) {
+      if (
+        normalizedModel === undefined ||
+        !targetedModels.some((entry) => normalizeCompactionModel(entry) === normalizedModel)
+      ) {
+        continue;
+      }
     }
-    const tier =
-      rule.providerInstanceId !== undefined
-        ? ruleModel !== undefined
-          ? 4
-          : 2
-        : ruleModel !== undefined
-          ? 3
-          : 1;
+    const tier = rule.providerInstanceId !== undefined ? (hasModels ? 4 : 2) : hasModels ? 3 : 1;
     if (tier > matchedTier) {
       matched = rule;
       matchedTier = tier;

@@ -12,7 +12,9 @@ import {
   AntigravitySettings,
   ClientSettingsSchema,
   ClaudeSettings,
+  COMPACTION_RULE_MAX_MODELS,
   COMPACTION_RULES_MAX_COUNT,
+  compactionRuleModels,
   type CompactionRule,
   DEFAULT_SERVER_SETTINGS,
   hasAnyCompactionRuleForInstance,
@@ -697,5 +699,86 @@ describe("compactionRules schema and resolveCompactionPolicy", () => {
         antigravity,
       ),
     ).toBe(true);
+  });
+
+  it("supports multi-model grouped compactionRules with 4-tier specificity and bounds", () => {
+    const decoded = decodeServerSettings({
+      compactionRules: [
+        {
+          id: "group-heavy",
+          models: ["gemini-4-neon", "claude-opus-4-7", "gpt-5.4"],
+          threshold: { kind: "tokens", tokens: 350_000 },
+        },
+        {
+          id: "bad-empty-models",
+          models: [],
+          threshold: { kind: "tokens", tokens: 300_000 },
+        },
+        {
+          id: "bad-too-many-models",
+          models: Array.from({ length: COMPACTION_RULE_MAX_MODELS + 1 }, (_, i) => `m-${i}`),
+          threshold: { kind: "tokens", tokens: 300_000 },
+        },
+      ],
+    });
+    expect(decoded.compactionRules).toEqual([
+      {
+        id: "group-heavy",
+        models: ["gemini-4-neon", "claude-opus-4-7", "gpt-5.4"],
+        threshold: { kind: "tokens", tokens: 350_000 },
+      },
+    ]);
+
+    expect(
+      compactionRuleModels({
+        models: ["Gemini-4-Neon", "claude-opus-4-7", "gemini-4-neon"],
+        model: "claude-opus-4-7",
+      }),
+    ).toEqual(["Gemini-4-Neon", "claude-opus-4-7"]);
+
+    const settings = {
+      providerInstances: {},
+      compactionRules: [
+        { id: "global", threshold: { kind: "tokens", tokens: 400_000 } },
+        {
+          id: "fast-group",
+          models: ["gemini-4-flash", "claude-haiku-4-5"],
+          threshold: { kind: "percent", percent: 50 },
+        },
+        {
+          id: "ag-special",
+          providerInstanceId: antigravity,
+          models: ["gemini-4-flash", "gemini-4-neon"],
+          threshold: { kind: "tokens", tokens: 250_000 },
+        },
+      ] satisfies ReadonlyArray<CompactionRule>,
+    };
+
+    // Tier 4 provider+models group beats Tier 3 cross-provider group.
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: antigravity,
+        model: "GEMINI-4-FLASH",
+        maxTokens: 1_048_576,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 250_000, source: "rule", ruleId: "ag-special" });
+
+    // Tier 3 cross-provider group applies to claude-haiku-4-5 on Claude.
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: claude,
+        model: "claude-haiku-4-5",
+        maxTokens: 200_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 100_000, source: "rule", ruleId: "fast-group" });
+
+    // Unlisted model falls back to Tier 1 global rule.
+    expect(
+      resolveCompactionPolicy(settings, {
+        instanceId: codex,
+        model: "gpt-5.4",
+        maxTokens: 1_000_000,
+      }),
+    ).toEqual({ kind: "threshold", tokens: 400_000, source: "rule", ruleId: "global" });
   });
 });

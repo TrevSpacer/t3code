@@ -1,4 +1,5 @@
 import {
+  COMPACTION_RULE_MAX_MODELS,
   COMPACTION_RULE_MAX_PERCENT,
   COMPACTION_RULE_MAX_TOKENS,
   COMPACTION_RULE_MIN_PERCENT,
@@ -6,6 +7,7 @@ import {
   COMPACTION_RULES_MAX_COUNT,
   PROVIDER_DISPLAY_NAMES,
   ProviderInstanceId,
+  compactionRuleModels,
   defaultInstanceIdForDriver,
   type CompactionRule,
   type CompactionRuleThreshold,
@@ -14,16 +16,16 @@ import {
 } from "@t3tools/contracts";
 
 export const ALL_PROVIDERS_VALUE = "__all_providers__";
-export const ALL_MODELS_VALUE = "__all_models__";
-export const CUSTOM_MODEL_VALUE = "__custom_model__";
 export const DEFAULT_NEW_RULE_TOKENS = 400_000;
 export const DEFAULT_NEW_RULE_PERCENT = 40;
 
 export type CompactionRuleMode = CompactionRuleThreshold["kind"];
+export type GlobalCompactionMode = "default" | "tokens" | "percent";
 
 export interface CompactionRuleModelOption {
   readonly slug: string;
   readonly name: string;
+  readonly providerLabel?: string | undefined;
 }
 
 export interface CompactionRuleProviderOption {
@@ -33,29 +35,39 @@ export interface CompactionRuleProviderOption {
   readonly models: ReadonlyArray<CompactionRuleModelOption>;
 }
 
-function normalizeCompactionModelKey(model: string | undefined): string {
-  return model?.trim().toLowerCase() ?? "";
+function normalizeModelKey(model: string): string {
+  return model.trim().toLowerCase();
 }
 
-function compactionRuleScopeKey(
-  rule: Pick<CompactionRule, "providerInstanceId" | "model">,
-): string {
-  return `${rule.providerInstanceId ?? "*"}::${normalizeCompactionModelKey(rule.model) || "*"}`;
+function deduplicateModels(rawModels: ReadonlyArray<string>): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  const result: Array<string> = [];
+  for (const raw of rawModels) {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
 }
 
-/** 4 = provider+model, 3 = model (any provider), 2 = provider (all models), 1 = global. */
-export function compactionRuleSpecificity(
-  rule: Pick<CompactionRule, "providerInstanceId" | "model">,
-): 1 | 2 | 3 | 4 {
+function isGlobalCompactionRule(rule: CompactionRule): boolean {
+  return rule.providerInstanceId === undefined && compactionRuleModels(rule).length === 0;
+}
+
+/** 4 = provider+models, 3 = models (any provider), 2 = provider (all models), 1 = global. */
+function compactionRuleSpecificity(rule: CompactionRule): 1 | 2 | 3 | 4 {
   const hasProvider = rule.providerInstanceId !== undefined;
-  const hasModel = normalizeCompactionModelKey(rule.model).length > 0;
-  if (hasProvider && hasModel) return 4;
-  if (!hasProvider && hasModel) return 3;
-  if (hasProvider && !hasModel) return 2;
+  const hasModels = compactionRuleModels(rule).length > 0;
+  if (hasProvider && hasModels) return 4;
+  if (!hasProvider && hasModels) return 3;
+  if (hasProvider && !hasModels) return 2;
   return 1;
 }
 
-export function sortCompactionRulesForDisplay(
+function sortCompactionRulesForDisplay(
   rules: ReadonlyArray<CompactionRule>,
 ): ReadonlyArray<CompactionRule> {
   return rules
@@ -64,25 +76,88 @@ export function sortCompactionRulesForDisplay(
     .map(({ rule }) => rule);
 }
 
-function hasDuplicateCompactionRuleScope(
-  rules: ReadonlyArray<CompactionRule>,
-  candidate: Pick<CompactionRule, "providerInstanceId" | "model">,
-  ignoreRuleId?: string,
-): boolean {
-  const key = compactionRuleScopeKey(candidate);
-  return rules.some((rule) => rule.id !== ignoreRuleId && compactionRuleScopeKey(rule) === key);
-}
-
-function nextCompactionRuleId(existing: ReadonlyArray<CompactionRule>): string {
+function nextCompactionRuleId(existing: ReadonlyArray<CompactionRule>, prefix = "group"): string {
   const used = new Set(existing.map((rule) => rule.id));
   for (let index = 1; index <= existing.length + 1; index += 1) {
-    const candidate = `rule-${index}`;
+    const candidate = `${prefix}-${index}`;
     if (!used.has(candidate)) return candidate;
   }
-  return `rule-${existing.length + 1}`;
+  return `${prefix}-${existing.length + 1}`;
 }
 
-export type ParseCompactionThresholdResult =
+function buildCanonicalRule(input: {
+  readonly id: string;
+  readonly providerInstanceId?: ProviderInstanceId | undefined;
+  readonly models: ReadonlyArray<string>;
+  readonly threshold: CompactionRuleThreshold;
+}): CompactionRule {
+  return {
+    id: input.id,
+    ...(input.providerInstanceId === undefined
+      ? {}
+      : { providerInstanceId: input.providerInstanceId }),
+    ...(input.models.length === 0 ? {} : { models: input.models }),
+    threshold: input.threshold,
+  };
+}
+
+/** Removes `keysToMove` from other model-targeted rules at the same provider scope; drops empty ones. */
+function stripModelsFromSameScopeRules(
+  rules: ReadonlyArray<CompactionRule>,
+  providerInstanceId: ProviderInstanceId | undefined,
+  keysToMove: ReadonlySet<string>,
+  ignoreRuleId?: string,
+): ReadonlyArray<CompactionRule> {
+  if (keysToMove.size === 0) return rules;
+  const next: Array<CompactionRule> = [];
+  for (const rule of rules) {
+    if (rule.id === ignoreRuleId || rule.providerInstanceId !== providerInstanceId) {
+      next.push(rule);
+      continue;
+    }
+    const existingModels = compactionRuleModels(rule);
+    if (existingModels.length === 0) {
+      next.push(rule);
+      continue;
+    }
+    const remaining = existingModels.filter((model) => !keysToMove.has(normalizeModelKey(model)));
+    if (remaining.length === existingModels.length) {
+      next.push(rule);
+    } else if (remaining.length > 0) {
+      next.push(
+        buildCanonicalRule({
+          id: rule.id,
+          providerInstanceId: rule.providerInstanceId,
+          models: remaining,
+          threshold: rule.threshold,
+        }),
+      );
+    }
+    // If a model-targeted rule loses its last model, drop it rather than widening it to all-models.
+  }
+  return next;
+}
+
+export function partitionCompactionRules(rules: ReadonlyArray<CompactionRule>): {
+  readonly globalRule: CompactionRule | undefined;
+  readonly overrideRules: ReadonlyArray<CompactionRule>;
+} {
+  let globalRule: CompactionRule | undefined;
+  const overrides: Array<CompactionRule> = [];
+  for (const rule of rules) {
+    if (globalRule === undefined && isGlobalCompactionRule(rule)) {
+      globalRule = rule;
+    } else {
+      overrides.push(rule);
+    }
+  }
+  return {
+    globalRule,
+    overrideRules: sortCompactionRulesForDisplay(overrides),
+  };
+}
+
+type ParseCompactionThresholdResult =
   | { readonly ok: true; readonly threshold: CompactionRuleThreshold }
   | { readonly ok: false; readonly reason: "invalid_tokens" | "invalid_percent" };
 
@@ -110,6 +185,20 @@ export function parseCompactionThresholdInput(
     : { ok: false, reason: "invalid_percent" };
 }
 
+export function formatCompactTokenCount(tokens: number): string {
+  if (tokens >= 1_000_000 && tokens % 100_000 === 0) {
+    const millions = tokens / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`;
+  }
+  if (tokens % 1_000 === 0) {
+    return `${tokens / 1_000}k`;
+  }
+  if (tokens % 100 === 0) {
+    return `${(tokens / 1_000).toFixed(1)}k`;
+  }
+  return tokens.toLocaleString();
+}
+
 export function buildProviderRuleOptions(
   settings: Pick<ServerSettings, "providerInstances">,
   providers: ReadonlyArray<ServerProvider>,
@@ -122,10 +211,10 @@ export function buildProviderRuleOptions(
     const seenModels = new Set<string>();
     const models: Array<CompactionRuleModelOption> = [];
     for (const model of provider.models) {
-      const key = model.slug.trim().toLowerCase();
+      const key = normalizeModelKey(model.slug);
       if (key.length === 0 || seenModels.has(key)) continue;
       seenModels.add(key);
-      models.push({ slug: model.slug, name: model.name });
+      models.push({ slug: model.slug, name: model.name, providerLabel: label });
     }
     byId.set(provider.instanceId, {
       instanceId: provider.instanceId,
@@ -156,83 +245,182 @@ export function collectCatalogModelsForProvider(
   if (selectedInstanceId !== undefined) {
     return providerOptions.find((option) => option.instanceId === selectedInstanceId)?.models ?? [];
   }
-  const seen = new Set<string>();
-  const models: Array<CompactionRuleModelOption> = [];
+  const byKey = new Map<string, { slug: string; name: string; providers: Array<string> }>();
   for (const option of providerOptions) {
     for (const model of option.models) {
-      const key = model.slug.trim().toLowerCase();
-      if (seen.has(key)) continue;
-      seen.add(key);
-      models.push(model);
+      const key = normalizeModelKey(model.slug);
+      const existing = byKey.get(key);
+      if (existing === undefined) {
+        byKey.set(key, { slug: model.slug, name: model.name, providers: [option.label] });
+      } else if (!existing.providers.includes(option.label)) {
+        existing.providers.push(option.label);
+      }
     }
   }
-  return models.toSorted((left, right) => left.name.localeCompare(right.name));
+  return [...byKey.values()]
+    .map((entry) => ({
+      slug: entry.slug,
+      name: entry.name,
+      providerLabel: entry.providers.join(", "),
+    }))
+    .toSorted((left, right) => left.name.localeCompare(right.name));
 }
 
-export type MutateCompactionRulesResult =
+export function findOtherGroupForModel(
+  rules: ReadonlyArray<CompactionRule>,
+  providerInstanceId: ProviderInstanceId | undefined,
+  modelSlug: string,
+  ignoreRuleId?: string,
+): CompactionRule | undefined {
+  const targetKey = normalizeModelKey(modelSlug);
+  if (targetKey.length === 0) return undefined;
+  return rules.find(
+    (rule) =>
+      rule.id !== ignoreRuleId &&
+      rule.providerInstanceId === providerInstanceId &&
+      compactionRuleModels(rule).some((entry) => normalizeModelKey(entry) === targetKey),
+  );
+}
+
+type MutateCompactionRulesResult =
   | { readonly ok: true; readonly rules: ReadonlyArray<CompactionRule> }
   | {
       readonly ok: false;
-      readonly reason: "duplicate_scope" | "max_rules_reached" | "empty_model";
+      readonly reason:
+        | "duplicate_scope"
+        | "max_rules_reached"
+        | "max_models_reached"
+        | "empty_model";
     };
 
-export function addCompactionRule(
+export function setGlobalCompactionRule(
+  existing: ReadonlyArray<CompactionRule>,
+  threshold: CompactionRuleThreshold | null,
+): MutateCompactionRulesResult {
+  const currentGlobal = existing.find(isGlobalCompactionRule);
+  const withoutGlobals = existing.filter((rule) => !isGlobalCompactionRule(rule));
+  if (threshold === null) {
+    return { ok: true, rules: sortCompactionRulesForDisplay(withoutGlobals) };
+  }
+  if (currentGlobal === undefined && withoutGlobals.length >= COMPACTION_RULES_MAX_COUNT) {
+    return { ok: false, reason: "max_rules_reached" };
+  }
+  const id =
+    currentGlobal?.id ??
+    (withoutGlobals.some((r) => r.id === "global")
+      ? nextCompactionRuleId(withoutGlobals, "global")
+      : "global");
+  return {
+    ok: true,
+    rules: sortCompactionRulesForDisplay([...withoutGlobals, { id, threshold }]),
+  };
+}
+
+export function addCompactionGroup(
   existing: ReadonlyArray<CompactionRule>,
   draft: {
     readonly providerInstanceId?: ProviderInstanceId | undefined;
-    readonly model?: string | undefined;
+    readonly models: ReadonlyArray<string>;
     readonly threshold: CompactionRuleThreshold;
   },
 ): MutateCompactionRulesResult {
-  if (existing.length >= COMPACTION_RULES_MAX_COUNT) {
+  const models = deduplicateModels(draft.models);
+  if (draft.providerInstanceId === undefined && models.length === 0) {
+    return { ok: false, reason: "empty_model" };
+  }
+  if (models.length > COMPACTION_RULE_MAX_MODELS) {
+    return { ok: false, reason: "max_models_reached" };
+  }
+  if (models.length === 0 && draft.providerInstanceId !== undefined) {
+    const hasProviderAll = existing.some(
+      (rule) =>
+        rule.providerInstanceId === draft.providerInstanceId &&
+        compactionRuleModels(rule).length === 0,
+    );
+    if (hasProviderAll) {
+      return { ok: false, reason: "duplicate_scope" };
+    }
+  }
+  const movedKeys = new Set(models.map(normalizeModelKey));
+  const cleaned = stripModelsFromSameScopeRules(existing, draft.providerInstanceId, movedKeys);
+  if (cleaned.length >= COMPACTION_RULES_MAX_COUNT) {
     return { ok: false, reason: "max_rules_reached" };
   }
-  const trimmedModel = draft.model?.trim();
-  if (draft.model !== undefined && trimmedModel === "") {
-    return { ok: false, reason: "empty_model" };
-  }
-  const candidate: CompactionRule = {
-    id: nextCompactionRuleId(existing),
-    ...(draft.providerInstanceId === undefined
-      ? {}
-      : { providerInstanceId: draft.providerInstanceId }),
-    ...(trimmedModel === undefined ? {} : { model: trimmedModel }),
+  const candidate = buildCanonicalRule({
+    id: nextCompactionRuleId(cleaned),
+    providerInstanceId: draft.providerInstanceId,
+    models,
     threshold: draft.threshold,
-  };
-  if (hasDuplicateCompactionRuleScope(existing, candidate)) {
-    return { ok: false, reason: "duplicate_scope" };
-  }
-  return { ok: true, rules: sortCompactionRulesForDisplay([...existing, candidate]) };
+  });
+  return { ok: true, rules: sortCompactionRulesForDisplay([...cleaned, candidate]) };
 }
 
-export function updateCompactionRule(
+export function updateCompactionGroupThreshold(
   existing: ReadonlyArray<CompactionRule>,
   ruleId: string,
-  next: {
-    readonly providerInstanceId?: ProviderInstanceId | undefined;
-    readonly model?: string | undefined;
-    readonly threshold: CompactionRuleThreshold;
-  },
+  threshold: CompactionRuleThreshold,
+): ReadonlyArray<CompactionRule> {
+  return sortCompactionRulesForDisplay(
+    existing.map((rule) => (rule.id === ruleId ? { ...rule, threshold } : rule)),
+  );
+}
+
+export function toggleModelInCompactionGroup(
+  existing: ReadonlyArray<CompactionRule>,
+  ruleId: string,
+  rawModelSlug: string,
 ): MutateCompactionRulesResult {
-  const trimmedModel = next.model?.trim();
-  if (next.model !== undefined && trimmedModel === "") {
+  const trimmed = rawModelSlug.trim();
+  if (trimmed.length === 0) {
     return { ok: false, reason: "empty_model" };
   }
-  const updatedRule: CompactionRule = {
-    id: ruleId,
-    ...(next.providerInstanceId === undefined
-      ? {}
-      : { providerInstanceId: next.providerInstanceId }),
-    ...(trimmedModel === undefined ? {} : { model: trimmedModel }),
-    threshold: next.threshold,
-  };
-  if (hasDuplicateCompactionRuleScope(existing, updatedRule, ruleId)) {
-    return { ok: false, reason: "duplicate_scope" };
+  const target = existing.find((rule) => rule.id === ruleId);
+  if (target === undefined) {
+    return { ok: true, rules: existing };
   }
+  const key = normalizeModelKey(trimmed);
+  const currentModels = compactionRuleModels(target);
+  const alreadyPresent = currentModels.some((entry) => normalizeModelKey(entry) === key);
+
+  if (alreadyPresent) {
+    const remaining = currentModels.filter((entry) => normalizeModelKey(entry) !== key);
+    if (remaining.length === 0) {
+      // Drop the empty model-targeted group rather than silently widening it to all-models/global.
+      return { ok: true, rules: existing.filter((rule) => rule.id !== ruleId) };
+    }
+    const updated = buildCanonicalRule({
+      id: target.id,
+      providerInstanceId: target.providerInstanceId,
+      models: remaining,
+      threshold: target.threshold,
+    });
+    return {
+      ok: true,
+      rules: sortCompactionRulesForDisplay(
+        existing.map((rule) => (rule.id === ruleId ? updated : rule)),
+      ),
+    };
+  }
+
+  if (currentModels.length + 1 > COMPACTION_RULE_MAX_MODELS) {
+    return { ok: false, reason: "max_models_reached" };
+  }
+  const cleaned = stripModelsFromSameScopeRules(
+    existing,
+    target.providerInstanceId,
+    new Set([key]),
+    ruleId,
+  );
+  const updated = buildCanonicalRule({
+    id: target.id,
+    providerInstanceId: target.providerInstanceId,
+    models: [...currentModels, trimmed],
+    threshold: target.threshold,
+  });
   return {
     ok: true,
     rules: sortCompactionRulesForDisplay(
-      existing.map((rule) => (rule.id === ruleId ? updatedRule : rule)),
+      cleaned.map((rule) => (rule.id === ruleId ? updated : rule)),
     ),
   };
 }
