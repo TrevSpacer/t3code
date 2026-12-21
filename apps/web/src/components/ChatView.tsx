@@ -432,6 +432,7 @@ import {
   keptProviderTurns,
   latestProviderTurnTokenUsage,
   resumeCompactionAvailableAtMs,
+  withConfiguredAutoCompactThreshold,
 } from "@t3tools/client-runtime/state/context-window";
 import {
   MOBILE_COMPOSER_VIEW_TRANSITION_NAME,
@@ -1882,10 +1883,14 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  const activeContextWindow = deriveLatestContextWindowSnapshot(
-    serverVisibleTurnItems ?? [],
-    activeThreadLiveTokenUsage,
+  const activeContextWindow = withConfiguredAutoCompactThreshold(
+    deriveLatestContextWindowSnapshot(
+      serverVisibleTurnItems ?? [],
+      activeThreadLiveTokenUsage,
+      activeProviderThread,
+    ),
     activeProviderThread,
+    serverConfig?.settings,
   );
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(
     serverProjection,

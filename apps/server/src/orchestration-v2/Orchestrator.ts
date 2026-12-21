@@ -172,6 +172,7 @@ import {
   unattendedSteerAllowed,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
+import { autoCompactionTarget } from "./AutoCompaction.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
 import {
   ContextHandoffServiceV2,
@@ -3647,6 +3648,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(queuedMessage.idleCompaction === undefined
             ? {}
             : { idleCompaction: queuedMessage.idleCompaction }),
+          ...(queuedMessage.autoCompactThreshold === undefined
+            ? {}
+            : { autoCompactThreshold: queuedMessage.autoCompactThreshold }),
         }),
         ...(freshContext ? { freshContext: true } : {}),
         providerThreadId: queuedProviderThread.id,
@@ -7719,6 +7723,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly senderThreadId?: OrchestrationV2ConversationMessage["senderThreadId"];
     readonly linkedSender?: OrchestrationV2ConversationMessage["linkedSender"];
     readonly idleCompaction?: OrchestrationV2ConversationMessage["idleCompaction"];
+    readonly autoCompactThreshold?: OrchestrationV2ConversationMessage["autoCompactThreshold"];
     readonly delegatedCompletion?: OrchestrationV2ConversationMessage["delegatedCompletion"];
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
@@ -7874,6 +7879,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          ...(input.autoCompactThreshold === undefined
+            ? {}
+            : { autoCompactThreshold: input.autoCompactThreshold }),
           id: input.messageId,
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -7900,6 +7908,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(input.senderThreadId === undefined ? {} : { senderThreadId: input.senderThreadId }),
           ...(input.linkedSender === undefined ? {} : { linkedSender: input.linkedSender }),
           ...(input.idleCompaction === undefined ? {} : { idleCompaction: input.idleCompaction }),
+          ...(input.autoCompactThreshold === undefined
+            ? {}
+            : { autoCompactThreshold: input.autoCompactThreshold }),
           id: idAllocator.derive.userTurnItem({ messageId: input.messageId }),
           threadId: input.command.threadId,
           runId: messageInput.runId,
@@ -8582,7 +8593,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let projection = yield* getProjectionWithPendingEvents(
       command.threadId,
       events,
-      command.idleCompaction === undefined
+      command.idleCompaction === undefined && command.autoCompactThreshold === undefined
         ? {
             keepRunIds,
             keepMessageId: command.messageId,
@@ -8637,6 +8648,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Its handoff reaches back to the last delivery on that thread.
     if (
       command.idleCompaction === undefined &&
+      command.autoCompactThreshold === undefined &&
       (projection.contextTransfers.some(
         (transfer) => transfer.type === "fork" || transfer.type === "merge_back",
       ) ||
@@ -8779,19 +8791,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // The service checked eligibility on an earlier snapshot. Recheck it here so a Snooze, Settle,
     // selection change or cache expiry that committed since drops the /compact instead of being
     // undone; a run or a delegated result that landed since makes the thread busy.
+    const hasBusyOrPendingDeliveryRun = () =>
+      projection.runs.some(
+        (run) =>
+          run.status === "queued" ||
+          isActiveRun(run) ||
+          (run.delegatedCompletion?.disposition === "open" &&
+            run.delegatedCompletion.delivery !== null &&
+            !projection.messages.some(
+              (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
+            )),
+      );
     if (
-      command.idleCompaction === "beforeCacheExpires" &&
-      (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
-        projection.runs.some(
-          (run) =>
-            run.status === "queued" ||
-            isActiveRun(run) ||
-            (run.delegatedCompletion?.disposition === "open" &&
-              run.delegatedCompletion.delivery !== null &&
-              !projection.messages.some(
-                (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
-              )),
-        ))
+      (command.idleCompaction === "beforeCacheExpires" &&
+        (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
+          hasBusyOrPendingDeliveryRun())) ||
+      (command.autoCompactThreshold !== undefined &&
+        (autoCompactionTarget(projection, command.autoCompactThreshold) === null ||
+          hasBusyOrPendingDeliveryRun()))
     ) {
       yield* emit(
         events,
@@ -9436,6 +9453,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(command.autoCompactThreshold === undefined
+          ? {}
+          : { autoCompactThreshold: command.autoCompactThreshold }),
         forceRestart: dispatchMode.type === "restart_active",
       });
       return;
@@ -9788,6 +9808,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(command.autoCompactThreshold === undefined
+          ? {}
+          : { autoCompactThreshold: command.autoCompactThreshold }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
         id: command.messageId,
         threadId: command.threadId,
@@ -9941,6 +9964,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(command.idleCompaction === undefined
               ? {}
               : { idleCompaction: command.idleCompaction }),
+            ...(command.autoCompactThreshold === undefined
+              ? {}
+              : { autoCompactThreshold: command.autoCompactThreshold }),
             type: "user_message",
             messageId: command.messageId,
             inputIntent: "queued_turn",
@@ -10256,6 +10282,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(command.autoCompactThreshold === undefined
+          ? {}
+          : { autoCompactThreshold: command.autoCompactThreshold }),
         ...(followsThreadSelection ? { followsThreadSelection: true as const } : {}),
         id: command.messageId,
         threadId: command.threadId,
@@ -10280,6 +10309,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
         ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
         ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+        ...(command.autoCompactThreshold === undefined
+          ? {}
+          : { autoCompactThreshold: command.autoCompactThreshold }),
         id: idAllocator.derive.userTurnItem({ messageId: command.messageId }),
         threadId: command.threadId,
         runId,
@@ -11128,6 +11160,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+      ...(command.autoCompactThreshold === undefined
+        ? {}
+        : { autoCompactThreshold: command.autoCompactThreshold }),
       id: command.messageId,
       threadId: command.threadId,
       runId,
@@ -11151,6 +11186,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(command.senderThreadId === undefined ? {} : { senderThreadId: command.senderThreadId }),
       ...(command.linkedSender === undefined ? {} : { linkedSender: command.linkedSender }),
       ...(command.idleCompaction === undefined ? {} : { idleCompaction: command.idleCompaction }),
+      ...(command.autoCompactThreshold === undefined
+        ? {}
+        : { autoCompactThreshold: command.autoCompactThreshold }),
       id: idAllocator.derive.userTurnItem({ messageId: command.messageId }),
       threadId: command.threadId,
       runId,
@@ -14406,6 +14444,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ...(queuedMessage.idleCompaction === undefined
         ? {}
         : { idleCompaction: queuedMessage.idleCompaction }),
+      ...(queuedMessage.autoCompactThreshold === undefined
+        ? {}
+        : { autoCompactThreshold: queuedMessage.autoCompactThreshold }),
       forceRestart: false,
     });
   });

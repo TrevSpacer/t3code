@@ -108,6 +108,40 @@ describe("ProviderSettingsForm helpers", () => {
       nextProviderConfigWithFieldValue({ launchArgs: "--x" }, autoCompactWindow!, "300000"),
     ).toEqual({ launchArgs: "--x", autoCompactWindow: "300000" });
   });
+
+  it("exposes and validates autoCompactWindow for Antigravity", () => {
+    const antigravity = providerClients.get(ProviderDriverKind.make("antigravity"));
+    expect(antigravity).toBeDefined();
+    const autoCompactWindow = deriveProviderSettingsFields(antigravity!).find(
+      (field) => field.key === "autoCompactWindow",
+    );
+    expect(autoCompactWindow).toMatchObject({
+      key: "autoCompactWindow",
+      label: "Auto-compact after",
+      placeholder: "e.g. 400000",
+    });
+    expect(
+      nextProviderConfigWithFieldValue(
+        { authMethod: "oauth-personal" },
+        autoCompactWindow!,
+        "400k",
+      ),
+    ).toEqual({ authMethod: "oauth-personal" });
+    expect(
+      nextProviderConfigWithFieldValue(
+        { authMethod: "oauth-personal" },
+        autoCompactWindow!,
+        "400000",
+      ),
+    ).toEqual({ authMethod: "oauth-personal", autoCompactWindow: "400000" });
+    expect(
+      nextProviderConfigWithFieldValue(
+        { authMethod: "oauth-personal", autoCompactWindow: "400000" },
+        autoCompactWindow!,
+        "",
+      ),
+    ).toEqual({ authMethod: "oauth-personal" });
+  });
 });
 
 describe("reconcileRowsDraft", () => {

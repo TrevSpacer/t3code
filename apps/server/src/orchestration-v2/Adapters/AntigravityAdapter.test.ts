@@ -372,6 +372,7 @@ interface OpenAgyOptions {
   readonly modelSelection?: ModelSelection;
   readonly initialNativeThreadId?: string;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
+  readonly getAutoCompactThreshold?: AntigravityAdapterOptions["getAutoCompactThreshold"];
   readonly onSessionEvent?: AntigravityAdapterOptions["onSessionEvent"];
   readonly flavorOverrides?: Partial<AcpAdapterFlavor>;
   readonly enableContinuation?: boolean;
@@ -420,6 +421,9 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
     ]),
     ...(options.profileDirectory ? { profileDirectory: options.profileDirectory } : {}),
     ...(options.supportsNativeGoals ? { supportsNativeGoals: options.supportsNativeGoals } : {}),
+    ...(options.getAutoCompactThreshold
+      ? { getAutoCompactThreshold: options.getAutoCompactThreshold }
+      : {}),
     ...(options.onSessionEvent ? { onSessionEvent: options.onSessionEvent } : {}),
     ...(options.enableContinuation === false
       ? {}
@@ -3970,6 +3974,61 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
             : [],
         );
         assert.deepEqual(rootReadStatuses, ["running", "completed"]);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "stamps autoCompactThreshold on usage_update and records beforeTokenCount on /compact completion",
+    () =>
+      Effect.gen(function* () {
+        let promptIndex = 0;
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.6.0",
+          getAutoCompactThreshold: () => Effect.succeed(400_000),
+          runtime: {
+            onPrompt: Effect.fn("autoCompactThreshold.onPrompt")(function* (_payload, _opts, ctrl) {
+              promptIndex += 1;
+              if (promptIndex === 1) {
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [{ name: "compact", description: "Compact conversation" }],
+                });
+                yield* ctrl.emitSessionUpdate(u.msg("Done."));
+                yield* ctrl.emitSessionUpdate({
+                  sessionUpdate: "usage_update",
+                  used: 412_000,
+                  size: 1_048_576,
+                });
+                return END_TURN;
+              }
+              yield* ctrl.emitSessionUpdate({
+                sessionUpdate: "usage_update",
+                used: 414_000,
+                size: 1_048_576,
+              });
+              return END_TURN;
+            }),
+          },
+        });
+
+        yield* agy.thread.turn("first turn");
+        const usageAfterTurn = agy.harness.eventsOf("provider_thread.updated").at(-1)
+          ?.providerThread.contextUsage;
+        assert.deepEqual(usageAfterTurn, {
+          usedTokens: 412_000,
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 400_000,
+        });
+
+        yield* agy.thread.turn("/compact");
+        const compactionItems = agy.harness
+          .eventsOf("turn_item.updated")
+          .flatMap((event) => (event.turnItem.type === "compaction" ? [event.turnItem] : []));
+        assert.equal(compactionItems.at(-1)?.status, "completed");
+        assert.equal(compactionItems.at(-1)?.beforeTokenCount, 414_000);
+        const usageAfterCompact = agy.harness.eventsOf("provider_thread.updated").at(-1)
+          ?.providerThread.contextUsage;
+        assert.isNull(usageAfterCompact);
       }).pipe(Effect.provide(layerSession)),
   );
 });

@@ -139,6 +139,7 @@ export interface AntigravityAdapterOptions {
   readonly defaultModel: Effect.Effect<string | undefined>;
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly supportsNativeGoals?: Effect.Effect<boolean>;
+  readonly getAutoCompactThreshold?: AcpAdapterFlavor["getAutoCompactThreshold"];
   readonly onSessionStarted?: (
     started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
     cwd: string,
@@ -492,6 +493,9 @@ export function makeAntigravityAcpAdapterFlavor(
     extractSubagentUpdate: extractAntigravitySubagentUpdate,
     supportsImagePrompts: true,
     compactViaAdvertisedCommand: true,
+    ...(options.getAutoCompactThreshold === undefined
+      ? {}
+      : { getAutoCompactThreshold: options.getAutoCompactThreshold }),
     requiresSignIn: isAntigravitySignInRequiredError,
     promptFailure: antigravityPromptFailure,
     checksVersionAtHandshake: true,

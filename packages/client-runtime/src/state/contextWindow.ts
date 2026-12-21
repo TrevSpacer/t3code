@@ -1,4 +1,5 @@
 import {
+  resolveAutoCompactThreshold,
   resolveIdleCompaction,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
@@ -257,6 +258,32 @@ export function deriveLatestContextWindowSnapshot(
   }
 
   return null;
+}
+
+/**
+ * Overlays the live Antigravity `autoCompactWindow` setting onto a derived context snapshot so
+ * editing or clearing the threshold in Settings updates open threads immediately without waiting
+ * for the next turn. Leaves all other drivers' provider-reported thresholds untouched.
+ */
+export function withConfiguredAutoCompactThreshold(
+  snapshot: ContextWindowSnapshot | null,
+  providerThread:
+    | Pick<OrchestrationV2ProviderThread, "driver" | "providerInstanceId">
+    | null
+    | undefined,
+  settings: Pick<ServerSettings, "providerInstances"> | null | undefined,
+): ContextWindowSnapshot | null {
+  if (snapshot === null || providerThread?.driver !== "antigravity" || settings == null) {
+    return snapshot;
+  }
+  const configured = resolveAutoCompactThreshold(settings, providerThread.providerInstanceId);
+  const next =
+    configured !== undefined && (snapshot.maxTokens == null || configured < snapshot.maxTokens)
+      ? configured
+      : null;
+  return snapshot.autoCompactThreshold === next
+    ? snapshot
+    : { ...snapshot, autoCompactThreshold: next };
 }
 
 export function hasDismissedResumeCompaction(

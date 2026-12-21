@@ -20,6 +20,8 @@ import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
 import { claudeResumeCompactionAge } from "@t3tools/shared/claudeCompaction";
 import {
+  AUTO_COMPACTING_LABEL,
+  formatAutoCompactTitle,
   IDLE_COMPACTING_LABELS,
   IDLE_COMPACTION_TITLES,
 } from "@t3tools/client-runtime/user-message";
@@ -64,6 +66,7 @@ import {
 } from "../../session-logic";
 import { type ChatMessage, type ProposedPlan, type TurnDiffSummary } from "../../types";
 import {
+  autoCompactThresholdOf,
   idleCompactionOf,
   isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
@@ -2272,6 +2275,7 @@ export function deriveMessagesTimelineRows(
   // and working indicator, from the moment the turn starts. Likewise an answered "compact before
   // continuing?" question folds into the compaction it asked for.
   const compactionRuns = new Map<RunId, OrchestrationV2IdleCompaction | undefined>();
+  const autoCompactRuns = new Map<RunId, number>();
   const compactedRunIds = new Set<RunId>();
   const pendingResumeCompactionAgeByRunId = new Map<RunId, string>();
   const resumeCompactionAgeByEntryId = new Map<string, string>();
@@ -2282,6 +2286,8 @@ export function deriveMessagesTimelineRows(
       isCompactionCommandMessage(entry.message)
     ) {
       compactionRuns.set(entry.message.runId, idleCompactionOf(entry.message));
+      const threshold = autoCompactThresholdOf(entry.message);
+      if (threshold !== undefined) autoCompactRuns.set(entry.message.runId, threshold);
     } else if (entry.kind === "work" && entry.entry.runId) {
       if (timelineEntryIsCompaction(entry)) {
         compactedRunIds.add(entry.entry.runId);
@@ -2301,8 +2307,17 @@ export function deriveMessagesTimelineRows(
     if (runId == null) return undefined;
     const reason = compactionRuns.get(runId);
     if (reason !== undefined) return resolve(IDLE_COMPACTION_TITLES[reason]);
+    const threshold = autoCompactRuns.get(runId);
+    if (threshold !== undefined) return formatAutoCompactTitle(threshold, resolve, input.locale);
     const age = resumeCompactionAgeByEntryId.get(entryId);
     return age ? resolve(msg`Context compacted after ${{ age }} idle`) : undefined;
+  };
+  const activeCompactionLabelForRun = (runId: RunId | null | undefined) => {
+    if (runId == null) return undefined;
+    const reason = compactionRuns.get(runId);
+    if (reason !== undefined) return resolve(IDLE_COMPACTING_LABELS[reason]);
+    if (autoCompactRuns.has(runId)) return resolve(AUTO_COMPACTING_LABEL);
+    return undefined;
   };
   const activeCompactionEntry = timelineEntries.find(
     (entry): entry is Extract<TimelineEntry, { kind: "work" }> =>
@@ -2492,11 +2507,11 @@ export function deriveMessagesTimelineRows(
       const compaction = timelineEntry.entry.structuredPayload;
       const compactionRunId = timelineEntry.entry.runId;
       const title = compactionTitle(compactionRunId, timelineEntry.id);
-      const reason = compactionRunId == null ? undefined : compactionRuns.get(compactionRunId);
+      const activeLabel = active ? activeCompactionLabelForRun(compactionRunId) : undefined;
       const failed = compaction?.type === "compaction" && compaction.status === "failed";
       const failure = failed ? compaction.summary?.trim() || undefined : undefined;
       const compacted =
-        !(active && reason) &&
+        !activeLabel &&
         compaction?.type === "compaction" &&
         compaction.status !== "failed" &&
         compaction.status !== "cancelled" &&
@@ -2511,8 +2526,7 @@ export function deriveMessagesTimelineRows(
         ...(failed ? { failed: true } : {}),
         ...(failure ? { failure } : {}),
         createdAt: timelineEntry.createdAt,
-        label:
-          active && reason ? resolve(IDLE_COMPACTING_LABELS[reason]) : timelineEntry.entry.label,
+        label: activeLabel ?? timelineEntry.entry.label,
         tokenCounts:
           compaction?.type === "compaction"
             ? contextCompactionTokenCounts(compaction, input.locale)
@@ -2793,16 +2807,14 @@ export function deriveMessagesTimelineRows(
     if (compactionRun) {
       if (!compactedRunIds.has(compactionRunId) && compactionRunId !== activeCompactionRunId) {
         const pending = compactionRunId === runningCompactionRunId;
-        const reason = compactionRuns.get(compactionRunId);
+        const activeLabel = pending ? activeCompactionLabelForRun(compactionRunId) : undefined;
         nextRows.push({
           kind: "context-compaction",
           id: `compaction:${compactionRunId}`,
           historyEndOrdinal: timelineEntryHistoryOrdinal(timelineEntry),
           createdAt: timelineEntry.createdAt,
           label: pending
-            ? reason
-              ? resolve(IDLE_COMPACTING_LABELS[reason])
-              : resolve(msg("Compacting context"))
+            ? (activeLabel ?? resolve(msg("Compacting context")))
             : resolve(msg("Context compaction")),
           tokenCounts: null,
           active: pending,

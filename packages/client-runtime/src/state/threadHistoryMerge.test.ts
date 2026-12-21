@@ -2254,3 +2254,44 @@ describe("threadHistoryAutoLoad", () => {
     }
   });
 });
+
+describe("mergeRestoredHistoryMessagesIntoProjection autoCompactThreshold", () => {
+  it("preserves autoCompactThreshold when restoring pruned user_message history items", () => {
+    const base = v2Projection;
+    const compactMessageId = "auto-compact-restored" as never;
+    const compactRow: OrchestrationV2ProjectedTurnItem = {
+      position: 0,
+      visibility: "local",
+      sourceThreadId: v2ThreadId,
+      sourceItemId: "ti-auto-compact" as never,
+      item: {
+        id: "ti-auto-compact" as never,
+        threadId: v2ThreadId,
+        runId: "run-compact" as never,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 0,
+        status: "completed",
+        title: null,
+        startedAt: DateTime.makeUnsafe("2026-12-20T23:00:00.000Z"),
+        completedAt: DateTime.makeUnsafe("2026-12-20T23:00:01.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-12-20T23:00:01.000Z"),
+        type: "user_message",
+        messageId: compactMessageId,
+        text: "/compact",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        autoCompactThreshold: 400_000,
+        inputIntent: "turn_start",
+      },
+    };
+    const merged = mergeRestoredHistoryMessagesIntoProjection(base, [compactRow]);
+    expect(
+      merged.messages.find((message) => message.id === compactMessageId)?.autoCompactThreshold,
+    ).toBe(400_000);
+  });
+});

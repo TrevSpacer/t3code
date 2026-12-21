@@ -77,6 +77,7 @@ import { useViewabilityAmount, type LegendListRef } from "@legendapp/list/react-
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { HandoffEndpoints } from "@t3tools/client-runtime/handoff";
 import {
+  AUTO_COMPACTING_LABEL,
   IDLE_COMPACTING_LABELS,
   fileQuotePreview,
   resolveUserMessageFileCards,
@@ -88,6 +89,7 @@ import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thr
 import type { WorkflowOpening } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   AuthFilesystemReadScope,
+  autoCompactThresholdOf,
   idleCompactionOf,
   isOrchestrationV2WorkActive,
   type OrchestrationMessageContext,
@@ -2729,14 +2731,17 @@ function renderFeedEntry(
       // Stands in for the compaction item until the provider reports it.
       const active = props.unsettledTurnId !== null && message.runId === props.unsettledTurnId;
       const reason = idleCompactionOf(message);
+      const autoThreshold = autoCompactThresholdOf(message);
       return (
         <ThreadContextDivider
           label={
             !active
               ? m(msg("Context compaction"))
-              : reason === undefined
-                ? m(msg("Compacting context"))
-                : props.m(IDLE_COMPACTING_LABELS[reason])
+              : reason !== undefined
+                ? props.m(IDLE_COMPACTING_LABELS[reason])
+                : autoThreshold !== undefined
+                  ? props.m(AUTO_COMPACTING_LABEL)
+                  : m(msg("Compacting context"))
           }
           icon="arrow.down.right.and.arrow.up.left"
           iconColor={iconSubtleColor}
@@ -4481,8 +4486,8 @@ export const ThreadFeed = memo(function ThreadFeed(props: ThreadFeedProps) {
   const reviewCommentColors = useReviewCommentColors();
   const unsettledTurnId = threadFeedRunIsUnsettled(props.latestRun) ? props.latestRun.runId : null;
   const compactionLabelsByEntryId = useMemo(
-    () => threadFeedCompactionLabels(props.feed, m),
-    [props.feed, m],
+    () => threadFeedCompactionLabels(props.feed, m, locale),
+    [props.feed, m, locale],
   );
   // One sheet for the setup's card, chip, and summary row, so it stays open as setup moves between them.
   const [setupDetailsThreadId, setSetupDetailsThreadId] = useState<string | null>(null);

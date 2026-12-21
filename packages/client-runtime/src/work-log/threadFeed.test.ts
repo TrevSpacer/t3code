@@ -650,6 +650,41 @@ it("binds a persisted resume answer only to the next compaction in its run", () 
   }
 });
 
+it("labels threshold-triggered auto-compaction rows in the feed", () => {
+  const prompt = projected(
+    {
+      ...userMessage(),
+      text: "/compact",
+      createdBy: "agent",
+      creationSource: "server",
+      autoCompactThreshold: 400_000,
+    },
+    0,
+  );
+  const compaction = projected(
+    {
+      ...base("auto-compact-item", "2026-06-20T00:00:02.000Z", 1),
+      type: "compaction",
+      driver: ProviderDriverKind.make("antigravity"),
+      status: "completed",
+      beforeTokenCount: 412_000,
+    },
+    1,
+  );
+  const feed = buildThreadFeed([prompt, compaction]);
+  const labels = threadFeedCompactionLabels(feed);
+  const compactRow = feed.find(
+    (entry) =>
+      entry.type === "activity-group" &&
+      entry.activities[0]?.projectedItem.item.type === "compaction",
+  );
+  expect(compactRow).toBeDefined();
+  expect(labels.get(compactRow!.id)).toEqual({
+    title: "Auto-compacted at 400K tokens",
+    compacting: "Auto-compacting…",
+  });
+});
+
 function base(id: string, updatedAt: string, ordinal: number) {
   const timestamp = DateTime.makeUnsafe(updatedAt);
   return {

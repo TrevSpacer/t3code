@@ -21,7 +21,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-  idleCompactionOf,
+  isServerCompactionMessage,
   isCompactionCommandMessage,
   isDelegatedAppThread,
   isDeliveredProviderTurn,
@@ -1351,7 +1351,7 @@ export const layer: Layer.Layer<
       // a finished thread never gets this error without anyone asking to compact.
       if (
         isCompactionCommandMessage(providerMessage) &&
-        idleCompactionOf(providerMessage) === undefined &&
+        !isServerCompactionMessage(providerMessage) &&
         Option.isSome(yield* findRemovedWorktree(projection.thread))
       ) {
         const now = yield* DateTime.now;

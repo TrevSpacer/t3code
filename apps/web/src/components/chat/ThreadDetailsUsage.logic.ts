@@ -125,3 +125,20 @@ export function poolSources(window: Pick<LimitPoolWindow, "members">) {
   const signedIn = window.members.some(({ account }) => account.environments.length > 0);
   return { hubs: [...new Set(hubs)], signedIn };
 }
+
+/**
+ * Context meter severity relative to the effective ceiling: the auto-compact threshold when set
+ * below the model window, otherwise the model window itself.
+ */
+export function contextUsageTone(
+  usedTokens: number,
+  maxTokens: number | null,
+  threshold: number | null,
+): "error" | "warning" | null {
+  const validMax = maxTokens !== null && maxTokens > 0 ? maxTokens : null;
+  if (validMax === null) return null;
+  const ceiling =
+    threshold !== null && threshold > 0 && threshold < validMax ? threshold : validMax;
+  const percent = Math.round(Math.max(0, Math.min(100, (usedTokens / ceiling) * 100)));
+  return percent >= 90 ? "error" : percent >= 80 ? "warning" : null;
+}

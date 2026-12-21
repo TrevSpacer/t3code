@@ -361,6 +361,68 @@ describe("deriveMessagesTimelineRows", () => {
     });
   });
 
+  it("hides the raw /compact message and renders auto-compact threshold copy while active and completed", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const firstUser = fixture.visibleTurnItems[0]!;
+    if (firstUser.item.type !== "user_message") throw new Error("Expected user fixture");
+    const last = fixture.visibleTurnItems.at(-1)!;
+    if (last.item.type !== "assistant_message") throw new Error("Expected assistant fixture");
+    const autoUser = {
+      ...firstUser,
+      item: {
+        ...firstUser.item,
+        runId: fixture.runId,
+        text: "/compact",
+        createdBy: "agent" as const,
+        creationSource: "server" as const,
+        autoCompactThreshold: 400_000,
+      },
+    };
+    const pendingRows = deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [autoUser],
+        optimisticMessages: [],
+      }),
+      isWorking: true,
+      runningRunId: fixture.runId,
+      activeTurnStartedAt: fixture.time(5),
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(pendingRows.some((row) => row.kind === "message")).toBe(false);
+    expect(pendingRows.find((row) => row.kind === "context-compaction")).toMatchObject({
+      active: true,
+      label: "Auto-compacting…",
+    });
+
+    const compactDone = {
+      ...last,
+      item: {
+        ...last.item,
+        type: "compaction" as const,
+        status: "completed" as const,
+        driver: null,
+        beforeTokenCount: 412_000,
+      },
+    };
+    const completedRows = deriveMessagesTimelineRows({
+      timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
+        visibleTurnItems: [autoUser, compactDone],
+        optimisticMessages: [],
+      }),
+      isWorking: false,
+      activeTurnStartedAt: null,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(completedRows.some((row) => row.kind === "message")).toBe(false);
+    expect(completedRows.find((row) => row.kind === "context-compaction")).toMatchObject({
+      active: false,
+      compacted: true,
+      title: "Auto-compacted at 400K tokens",
+    });
+  });
+
   it("rewinds the first visible run to thread start after a rewind", () => {
     const checkpoint = {
       runId: "turn-1" as never,

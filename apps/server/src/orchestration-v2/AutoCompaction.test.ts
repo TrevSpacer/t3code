@@ -1,0 +1,664 @@
+import { describe, expect, it } from "@effect/vitest";
+import {
+  CheckpointId,
+  CommandId,
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2DomainEvent,
+  type ServerProvider,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Tracer from "effect/Tracer";
+
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { autoCompactionTarget, type AutoCompactionRecords } from "./AutoCompaction.ts";
+import * as AutoCompactionService from "./AutoCompactionService.ts";
+import * as EventSink from "./EventSink.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+
+const NOW_MS = Date.parse("2026-12-20T23:00:00.000Z");
+const at = (offsetMs = 0) => DateTime.makeUnsafe(NOW_MS + offsetMs);
+const threadId = ThreadId.make("auto-compact-thread");
+const runId = RunId.make("run-1");
+const instanceId = ProviderInstanceId.make("antigravity");
+const driver = ProviderDriverKind.make("antigravity");
+const providerThreadId = ProviderThreadId.make("provider-thread-1");
+const modelSelection = { instanceId, model: "gemini-4-neon" };
+
+function makeRecords(
+  overrides: {
+    readonly usedTokens?: number | null;
+    readonly maxTokens?: number;
+    readonly messageText?: string;
+    readonly providerThreadUpdatedAtMs?: number;
+    readonly runStatus?: AutoCompactionRecords["runs"][number]["status"];
+    readonly extraRuns?: AutoCompactionRecords["runs"];
+    readonly turnItems?: AutoCompactionRecords["turnItems"];
+    readonly runtimeRequests?: AutoCompactionRecords["runtimeRequests"];
+    readonly archivedAt?: DateTime.Utc | null;
+    readonly settledAt?: DateTime.Utc | null;
+    readonly threadModel?: string;
+    readonly pendingBackgroundTasks?: AutoCompactionRecords["providerThreads"][number]["pendingBackgroundTasks"];
+  } = {},
+): AutoCompactionRecords {
+  const messageId = MessageId.make("message-1");
+  const nodeId = NodeId.make("root-node");
+  const usedTokens = overrides.usedTokens === undefined ? 412_000 : overrides.usedTokens;
+  const maxTokens = overrides.maxTokens ?? 1_048_576;
+  return {
+    thread: {
+      id: threadId,
+      projectId: ProjectId.make("project-1"),
+      title: "Antigravity thread",
+      createdBy: "user",
+      creationSource: "web",
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: overrides.threadModel ?? "gemini-4-neon" },
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      activeProviderThreadId: providerThreadId,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      createdAt: at(-60_000),
+      updatedAt: at(),
+      archivedAt: overrides.archivedAt ?? null,
+      settledAt: overrides.settledAt ?? null,
+      settledOverride: null,
+      lastVisitedAt: at(),
+      deletedAt: null,
+    },
+    runs: [
+      {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        modelSelection,
+        providerThreadId,
+        userMessageId: messageId,
+        rootNodeId: nodeId,
+        activeAttemptId: null,
+        status: overrides.runStatus ?? "completed",
+        requestedAt: at(-30_000),
+        startedAt: at(-25_000),
+        completedAt: at(-1_000),
+        checkpointId: CheckpointId.make("cp-1"),
+        contextHandoffId: null,
+      },
+      ...(overrides.extraRuns ?? []),
+    ],
+    messages: [
+      {
+        id: messageId,
+        threadId,
+        runId,
+        nodeId,
+        role: "user",
+        text: overrides.messageText ?? "Run the analysis",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        streaming: false,
+        createdAt: at(-30_000),
+        updatedAt: at(-30_000),
+      },
+    ],
+    providerThreads: [
+      {
+        id: providerThreadId,
+        driver,
+        providerInstanceId: instanceId,
+        providerSessionId: ProviderSessionId.make("session-1"),
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: { driver, nativeId: "native-1", strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        contextUsage:
+          usedTokens === null ? null : { usedTokens, maxTokens, autoCompactThreshold: 400_000 },
+        nativeMetadata: null,
+        pendingBackgroundTasks: overrides.pendingBackgroundTasks ?? [],
+        createdAt: at(-30_000),
+        updatedAt: DateTime.makeUnsafe(overrides.providerThreadUpdatedAtMs ?? NOW_MS),
+      },
+    ],
+    providerTurns: [],
+    runtimeRequests: overrides.runtimeRequests ?? [],
+    turnItems: overrides.turnItems ?? [],
+    contextTransfers: [],
+  };
+}
+
+describe("autoCompactionTarget", () => {
+  it("targets the completed run once context usage reaches threshold", () => {
+    expect(autoCompactionTarget(makeRecords({ usedTokens: 400_000 }), 400_000)).toEqual({ runId });
+    expect(autoCompactionTarget(makeRecords({ usedTokens: 412_000 }), 400_000)).toEqual({ runId });
+    expect(autoCompactionTarget(makeRecords({ usedTokens: 399_999 }), 400_000)).toBeNull();
+    expect(autoCompactionTarget(makeRecords({ usedTokens: null }), 400_000)).toBeNull();
+  });
+
+  it("skips smaller-window models where threshold meets or exceeds maxTokens", () => {
+    expect(
+      autoCompactionTarget(makeRecords({ usedTokens: 190_000, maxTokens: 200_000 }), 400_000),
+    ).toBeNull();
+    expect(
+      autoCompactionTarget(makeRecords({ usedTokens: 400_000, maxTokens: 400_000 }), 400_000),
+    ).toBeNull();
+  });
+
+  it("never compacts a /compact run, a run that already compacted, or stale pre-compaction usage", () => {
+    expect(autoCompactionTarget(makeRecords({ messageText: "/compact" }), 400_000)).toBeNull();
+    expect(
+      autoCompactionTarget(
+        makeRecords({
+          turnItems: [
+            {
+              id: TurnItemId.make("compact-1"),
+              threadId,
+              runId,
+              nodeId: NodeId.make("root-node"),
+              providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "compaction",
+              driver,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: at(-2_000),
+              completedAt: at(-500),
+              updatedAt: at(-500),
+            },
+          ],
+        }),
+        400_000,
+      ),
+    ).toBeNull();
+    // Stale usage from before a prior completed compaction on the same provider thread must not re-fire.
+    expect(
+      autoCompactionTarget(
+        makeRecords({
+          providerThreadUpdatedAtMs: NOW_MS - 5_000,
+          turnItems: [
+            {
+              id: TurnItemId.make("compact-prev"),
+              threadId,
+              runId: RunId.make("run-0"),
+              nodeId: NodeId.make("root-node"),
+              providerThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "compaction",
+              driver,
+              status: "completed",
+              title: "Context compacted",
+              startedAt: at(-6_000),
+              completedAt: at(-4_000),
+              updatedAt: at(-4_000),
+            },
+          ],
+        }),
+        400_000,
+      ),
+    ).toBeNull();
+  });
+
+  it("never fires mid-tool-loop, with queued runs, pending approvals, background tasks, or model switches", () => {
+    const base = makeRecords();
+    const queuedRun = {
+      ...base.runs[0]!,
+      id: RunId.make("run-2"),
+      ordinal: 2,
+      status: "queued" as const,
+    };
+    expect(autoCompactionTarget(makeRecords({ runStatus: "running" }), 400_000)).toBeNull();
+    expect(autoCompactionTarget(makeRecords({ extraRuns: [queuedRun] }), 400_000)).toBeNull();
+    expect(autoCompactionTarget(makeRecords({ archivedAt: at() }), 400_000)).toBeNull();
+    expect(autoCompactionTarget(makeRecords({ settledAt: at() }), 400_000)).toBeNull();
+    expect(
+      autoCompactionTarget(makeRecords({ threadModel: "claude-opus-5-5" }), 400_000),
+    ).toBeNull();
+    expect(
+      autoCompactionTarget(
+        makeRecords({
+          pendingBackgroundTasks: [
+            { taskId: "bg-1", kind: "command", description: "build", awaited: true },
+          ],
+        }),
+        400_000,
+      ),
+    ).toBeNull();
+  });
+});
+
+function makeMockProviderRegistry(advertisesCompact: boolean) {
+  const snapshot: ServerProvider = {
+    instanceId,
+    driver,
+    enabled: true,
+    installed: true,
+    version: "1.6.0",
+    status: "ready",
+    auth: { status: "authenticated", type: "oauth-personal", label: "Google account" },
+    checkedAt: "2026-12-20T23:00:00.000Z",
+    models: [],
+    slashCommands: advertisesCompact
+      ? [{ name: "compact", description: "Compact conversation" }]
+      : [{ name: "plan", description: "Plan" }],
+    skills: [],
+  };
+  return Layer.effect(
+    ProviderRegistry.ProviderRegistry,
+    Effect.map(ProviderRegistry.ProviderRegistry, (base) =>
+      ProviderRegistry.ProviderRegistry.of({
+        ...base,
+        getProviders: Effect.succeed([snapshot]),
+      }),
+    ),
+  ).pipe(Layer.provide(ProviderRegistry.layerEmpty));
+}
+
+function seedEvents(data: AutoCompactionRecords): ReadonlyArray<OrchestrationV2DomainEvent> {
+  return [
+    {
+      id: EventId.make("e-thread"),
+      type: "thread.created",
+      threadId,
+      occurredAt: at(-60_000),
+      payload: data.thread,
+    },
+    {
+      id: EventId.make("e-pt"),
+      type: "provider-thread.updated",
+      threadId,
+      occurredAt: data.providerThreads[0]!.updatedAt,
+      payload: data.providerThreads[0]!,
+    },
+    {
+      id: EventId.make("e-msg"),
+      type: "message.updated",
+      threadId,
+      runId,
+      occurredAt: at(-30_000),
+      payload: data.messages[0]!,
+    },
+    {
+      id: EventId.make("e-run"),
+      type: "run.created",
+      threadId,
+      runId,
+      occurredAt: at(-30_000),
+      payload: data.runs[0]!,
+    },
+  ];
+}
+
+function makeRuntime(options: {
+  readonly settings: Partial<Parameters<typeof ServerSettings.layerTest>[0]>;
+  readonly advertisesCompact: boolean;
+  readonly onDispatch?: (
+    command: Extract<
+      Parameters<Orchestrator.OrchestratorV2Shape["dispatch"]>[0],
+      { type: "message.dispatch" }
+    >,
+  ) => void;
+}) {
+  const adapter = {
+    instanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("no provider session expected"),
+  } as unknown as Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0][number];
+  const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: "auto-compaction" },
+    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    {
+      databaseLayer: SqlitePersistence.layerMemory,
+      runEffectWorker: false,
+      settings: options.settings,
+    },
+  );
+  const wrappedOrchestrator =
+    options.onDispatch === undefined
+      ? Layer.empty
+      : Layer.effect(
+          Orchestrator.OrchestratorV2,
+          Effect.gen(function* () {
+            const inner = yield* Orchestrator.OrchestratorV2;
+            return Orchestrator.OrchestratorV2.of({
+              ...inner,
+              dispatch: (command) =>
+                Effect.sync(() => {
+                  if (command.type === "message.dispatch") {
+                    options.onDispatch?.(command);
+                  }
+                  return { sequence: 1, storedEvents: [] };
+                }),
+            });
+          }),
+        ).pipe(Layer.provide(baseRuntime));
+
+  return Layer.mergeAll(
+    baseRuntime,
+    ServerSettings.layerTest(options.settings),
+    makeMockProviderRegistry(options.advertisesCompact),
+    wrappedOrchestrator,
+  );
+}
+
+describe("AutoCompactionService", () => {
+  it.effect(
+    "dispatches server /compact once when Antigravity advertises compact and exceeds threshold",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 412_000 });
+        const dispatched: Array<{
+          commandId: string;
+          text: string;
+          autoCompactThreshold?: number;
+        }> = [];
+        const done = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                Deferred.doneUnsafe(done, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        const layer = makeRuntime({
+          advertisesCompact: true,
+          settings: {
+            providerInstances: {
+              [instanceId]: {
+                driver,
+                enabled: true,
+                config: { autoCompactWindow: "400000" },
+              },
+            },
+          },
+          onDispatch: (cmd) => {
+            dispatched.push({
+              commandId: cmd.commandId,
+              text: cmd.text,
+              ...(cmd.autoCompactThreshold === undefined
+                ? {}
+                : { autoCompactThreshold: cmd.autoCompactThreshold }),
+            });
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: seedEvents(data) });
+          const service = yield* AutoCompactionService.make;
+          yield* service.start();
+          yield* Effect.yieldNow;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e-done"),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: at(),
+                payload: data.runs[0]!,
+              },
+            ],
+          });
+          yield* Deferred.await(done);
+        }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+        expect(dispatched).toEqual([
+          {
+            commandId: `server:auto-compact:${threadId}:${runId}`,
+            text: "/compact",
+            autoCompactThreshold: 400_000,
+          },
+        ]);
+      }),
+  );
+
+  it.effect("skips cleanly when the runtime does not advertise compact (older agy < 1.6.0)", () =>
+    Effect.gen(function* () {
+      const data = makeRecords({ usedTokens: 450_000 });
+      let dispatches = 0;
+      const done = yield* Deferred.make<void>();
+      const tracer = Tracer.make({
+        span(options) {
+          const span = new Tracer.NativeSpan(options);
+          const end = span.end.bind(span);
+          span.end = (...args) => {
+            end(...args);
+            if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+              Deferred.doneUnsafe(done, Effect.void);
+            }
+          };
+          return span;
+        },
+      });
+      const layer = makeRuntime({
+        advertisesCompact: false,
+        settings: {
+          providerInstances: {
+            [instanceId]: {
+              driver,
+              enabled: true,
+              config: { autoCompactWindow: "400000" },
+            },
+          },
+        },
+        onDispatch: () => {
+          dispatches += 1;
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events: seedEvents(data) });
+        const service = yield* AutoCompactionService.make;
+        yield* service.start();
+        yield* Effect.yieldNow;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("e-done"),
+              type: "run.updated",
+              threadId,
+              runId,
+              occurredAt: at(),
+              payload: data.runs[0]!,
+            },
+          ],
+        });
+        yield* Deferred.await(done);
+      }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+      expect(dispatches).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "drops a stale auto-compact dispatch atomically in Orchestrator if the thread moved on",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 350_000 });
+        const layer = makeRuntime({
+          advertisesCompact: true,
+          settings: {
+            providerInstances: {
+              [instanceId]: {
+                driver,
+                enabled: true,
+                config: { autoCompactWindow: "400000" },
+              },
+            },
+          },
+        });
+
+        const runsAfter = yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({ events: seedEvents(data) });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:auto-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`auto-compact:${threadId}:${runId}`),
+            threadId,
+            text: "/compact",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            autoCompactThreshold: 400_000,
+            dispatchMode: { type: "start_immediately" },
+          });
+          return (yield* store.getThreadRecords(threadId, ["runs"])).runs;
+        }).pipe(Effect.provide(layer));
+
+        expect(runsAfter).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
+    "accepts a valid auto-compact dispatch in Orchestrator and persists autoCompactThreshold",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 412_000 });
+        const layer = makeRuntime({
+          advertisesCompact: true,
+          settings: {
+            providerInstances: {
+              [instanceId]: {
+                driver,
+                enabled: true,
+                config: { autoCompactWindow: "400000" },
+              },
+            },
+          },
+        });
+
+        const after = yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({ events: seedEvents(data) });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:auto-compact:${threadId}:${runId}`),
+            messageId: MessageId.make(`auto-compact:${threadId}:${runId}`),
+            threadId,
+            text: "/compact",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            autoCompactThreshold: 400_000,
+            dispatchMode: { type: "start_immediately" },
+          });
+          return yield* store.getThreadRecords(threadId, ["runs", "messages"]);
+        }).pipe(Effect.provide(layer));
+
+        expect(after.runs).toHaveLength(2);
+        const compactMessage = after.messages.find(
+          (m) => m.id === MessageId.make(`auto-compact:${threadId}:${runId}`),
+        );
+        expect(compactMessage?.autoCompactThreshold).toBe(400_000);
+      }),
+  );
+
+  it.effect(
+    "does not query SQLite when autoCompactWindow is unset on the completed run's instance",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 450_000 });
+        let threadReads = 0;
+        const done = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                Deferred.doneUnsafe(done, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        const base = makeRuntime({
+          advertisesCompact: true,
+          settings: {},
+        });
+        const wrappedStore = Layer.effect(
+          ProjectionStore.ProjectionStoreV2,
+          Effect.map(ProjectionStore.ProjectionStoreV2, (store) =>
+            ProjectionStore.ProjectionStoreV2.of({
+              ...store,
+              getThread: (id) => {
+                threadReads += 1;
+                return store.getThread(id);
+              },
+            }),
+          ),
+        ).pipe(Layer.provide(base));
+        const layer = Layer.mergeAll(base, wrappedStore);
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: seedEvents(data) });
+          const service = yield* AutoCompactionService.make;
+          yield* service.start();
+          yield* Effect.yieldNow;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e-done-unset"),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: at(),
+                payload: data.runs[0]!,
+              },
+            ],
+          });
+          yield* Deferred.await(done);
+        }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+        expect(threadReads).toBe(0);
+      }),
+  );
+});

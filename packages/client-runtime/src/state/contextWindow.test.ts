@@ -14,7 +14,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  deriveLatestContextWindowSnapshot,
+  withConfiguredAutoCompactThreshold,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -202,5 +206,92 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
     );
+  });
+});
+
+describe("deriveLatestContextWindowSnapshot", () => {
+  it("flows autoCompactThreshold from providerThread.contextUsage and clears after a completed compaction without afterTokenCount", () => {
+    const providerThreadId = ProviderThreadId.make("pt-antigravity");
+    const updatedAt = DateTime.makeUnsafe("2026-12-20T23:00:00.000Z");
+    const providerThread = {
+      id: providerThreadId,
+      contextUsage: {
+        usedTokens: 412_000,
+        maxTokens: 1_048_576,
+        autoCompactThreshold: 400_000,
+      },
+      updatedAt,
+    };
+
+    const active = deriveLatestContextWindowSnapshot([], null, providerThread);
+    expect(active).toMatchObject({
+      usedTokens: 412_000,
+      maxTokens: 1_048_576,
+      autoCompactThreshold: 400_000,
+    });
+
+    const compactedAfter = deriveLatestContextWindowSnapshot(
+      [
+        {
+          item: {
+            type: "compaction",
+            status: "completed",
+            providerThreadId,
+            beforeTokenCount: 412_000,
+            completedAt: DateTime.makeUnsafe("2026-12-20T23:00:05.000Z"),
+            updatedAt: DateTime.makeUnsafe("2026-12-20T23:00:05.000Z"),
+          } as never,
+        },
+      ],
+      null,
+      providerThread,
+    );
+    expect(compactedAfter).toBeNull();
+  });
+
+  it("overlays live Antigravity autoCompactWindow changes without affecting other providers", () => {
+    const providerThreadId = ProviderThreadId.make("pt-antigravity-live");
+    const agyInstanceId = ProviderInstanceId.make("antigravity");
+    const agyDriver = ProviderDriverKind.make("antigravity");
+    const baseSnapshot = deriveLatestContextWindowSnapshot([], null, {
+      id: providerThreadId,
+      contextUsage: { usedTokens: 250_000, maxTokens: 1_048_576 },
+      updatedAt: DateTime.makeUnsafe("2026-12-20T23:00:00.000Z"),
+    });
+    expect(baseSnapshot?.autoCompactThreshold).toBeNull();
+
+    const agyThread = { driver: agyDriver, providerInstanceId: agyInstanceId };
+    const with400k = withConfiguredAutoCompactThreshold(baseSnapshot, agyThread, {
+      providerInstances: {
+        [agyInstanceId]: {
+          driver: agyDriver,
+          enabled: true,
+          config: { autoCompactWindow: "400000" },
+        },
+      },
+    });
+    expect(with400k?.autoCompactThreshold).toBe(400_000);
+
+    // Clearing the setting clears the tick mark immediately.
+    const cleared = withConfiguredAutoCompactThreshold(with400k, agyThread, {
+      providerInstances: {
+        [agyInstanceId]: {
+          driver: agyDriver,
+          enabled: true,
+          config: { autoCompactWindow: "" },
+        },
+      },
+    });
+    expect(cleared?.autoCompactThreshold).toBeNull();
+
+    // Non-Antigravity providers keep their provider-reported threshold untouched.
+    const claudeSnapshot = { ...baseSnapshot!, autoCompactThreshold: 167_000 };
+    expect(
+      withConfiguredAutoCompactThreshold(
+        claudeSnapshot,
+        { driver: ProviderDriverKind.make("claudeAgent"), providerInstanceId: claude },
+        { providerInstances: {} },
+      ),
+    ).toBe(claudeSnapshot);
   });
 });

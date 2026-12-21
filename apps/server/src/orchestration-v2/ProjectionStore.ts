@@ -71,7 +71,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   IDLE_COMPACTION_TEXT,
-  idleCompactionOf,
+  isServerCompactionMessage,
   isProviderNativeSubagentThread,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
@@ -2382,7 +2382,7 @@ export function threadShellFromProjection(
   );
 
   const userMessages = projection.messages
-    .filter((message) => message.role === "user" && idleCompactionOf(message) === undefined)
+    .filter((message) => message.role === "user" && !isServerCompactionMessage(message))
     .toSorted(
       (left, right) =>
         DateTime.toEpochMillis(right.updatedAt) - DateTime.toEpochMillis(left.updatedAt),
@@ -2603,7 +2603,7 @@ function isSilentRunForShell(
   return (
     run.status !== "failed" &&
     projection.messages.some(
-      (message) => message.id === run.userMessageId && idleCompactionOf(message) !== undefined,
+      (message) => message.id === run.userMessageId && isServerCompactionMessage(message),
     ) &&
     !projection.turnItems.some(
       (item) => item.runId === run.id && item.type === "compaction" && item.status === "failed",
@@ -12155,7 +12155,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         char(9, 10, 11, 12, 13, 32, 160, 5760, 8192, 8193, 8194, 8195,
           8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288, 65279)
       )`;
-    // Mirror idleCompactionOf.
+    // Mirror isServerCompactionMessage.
     const isIdleCompactionMessage = (alias: string) => {
       const payload = sql.literal(`${alias}.payload_json`);
       return sql`(
@@ -12164,6 +12164,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND coalesce(json_array_length(${payload}, '$.attachments'), 0) = 0
         AND (
           json_extract(${payload}, '$.idleCompaction') IS NOT NULL
+          OR json_extract(${payload}, '$.autoCompactThreshold') IS NOT NULL
           OR (
             json_extract(${payload}, '$.createdBy') = 'agent'
             AND json_extract(${payload}, '$.creationSource') = 'server'

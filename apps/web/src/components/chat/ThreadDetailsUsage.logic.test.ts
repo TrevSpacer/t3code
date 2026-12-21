@@ -8,7 +8,11 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { poolSources, resolveThreadDetailsLimits } from "./ThreadDetailsUsage.logic";
+import {
+  contextUsageTone,
+  poolSources,
+  resolveThreadDetailsLimits,
+} from "./ThreadDetailsUsage.logic";
 
 const now = Date.parse("2026-10-30T12:00:00.000Z");
 const checkedAt = "2026-10-30T11:59:00.000Z";
@@ -123,5 +127,23 @@ describe("resolveThreadDetailsLimits", () => {
       kind: "pool",
       rows: [{ label: "Session", left: 70, accounts: 1, from: { hubs: ["Hub"], signedIn: false } }],
     });
+  });
+});
+
+describe("contextUsageTone", () => {
+  it("warns relative to autoCompactThreshold when below maxTokens", () => {
+    expect(contextUsageTone(300_000, 1_048_576, 400_000)).toBeNull();
+    expect(contextUsageTone(320_000, 1_048_576, 400_000)).toBe("warning");
+    expect(contextUsageTone(360_000, 1_048_576, 400_000)).toBe("error");
+    expect(contextUsageTone(412_000, 1_048_576, 400_000)).toBe("error");
+  });
+
+  it("falls back to maxTokens when threshold is unset or at/above maxTokens", () => {
+    expect(contextUsageTone(150_000, 200_000, null)).toBeNull();
+    expect(contextUsageTone(160_000, 200_000, null)).toBe("warning");
+    expect(contextUsageTone(180_000, 200_000, null)).toBe("error");
+    expect(contextUsageTone(150_000, 200_000, 400_000)).toBeNull();
+    expect(contextUsageTone(180_000, 200_000, 400_000)).toBe("error");
+    expect(contextUsageTone(320_000, null, 400_000)).toBeNull();
   });
 });

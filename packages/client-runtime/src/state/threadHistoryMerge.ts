@@ -350,6 +350,9 @@ function messageFromHistoryTurnItem(
       ...(item.senderThreadId === undefined ? {} : { senderThreadId: item.senderThreadId }),
       ...(item.linkedSender === undefined ? {} : { linkedSender: item.linkedSender }),
       ...(item.idleCompaction === undefined ? {} : { idleCompaction: item.idleCompaction }),
+      ...(item.autoCompactThreshold === undefined
+        ? {}
+        : { autoCompactThreshold: item.autoCompactThreshold }),
       ...(item.workflowScript === undefined ? {} : { workflowScript: item.workflowScript }),
     };
   }

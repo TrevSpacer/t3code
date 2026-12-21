@@ -9683,6 +9683,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
   it.effect.each([
     ["T3 Code's idle compaction", "agent", "server", undefined, true, "/compact"],
     ["compacting on return", "user", "web", "onReturn", true, "/compact"],
+    ["auto-compacting at threshold", "agent", "server", undefined, true, "/compact"],
     ["a typed /compact", "user", "mobile", undefined, false, "/compact"],
   ] as const)(
     "keeps the shell on the user's last turn only during %s",
@@ -9732,6 +9733,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             createdBy,
             creationSource,
             ...(idleCompaction === undefined ? {} : { idleCompaction }),
+            ...(name === "auto-compacting at threshold" ? { autoCompactThreshold: 400_000 } : {}),
             id: messageId,
             threadId,
             runId,

@@ -9,10 +9,12 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  AntigravitySettings,
   ClientSettingsSchema,
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
   requiredScopesForProjectMutation,
+  resolveAutoCompactThreshold,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
@@ -37,6 +39,7 @@ const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+const decodeAntigravitySettings = Schema.decodeUnknownSync(AntigravitySettings);
 
 describe("storage cleanup settings", () => {
   it("keeps cleanup disabled for existing installations", () => {
@@ -403,3 +406,46 @@ it.each(["chatgpt", "openai"])(
     expect(settings.speechCorrectionWord).toBe("correct");
   },
 );
+
+describe("AntigravitySettings autoCompactWindow", () => {
+  it("defaults autoCompactWindow to empty and accepts valid 100k-1M thresholds", () => {
+    expect(decodeAntigravitySettings({}).autoCompactWindow).toBe("");
+    for (const valid of ["", "100000", "400000", "1000000"]) {
+      expect(decodeAntigravitySettings({ autoCompactWindow: valid }).autoCompactWindow).toBe(valid);
+    }
+    for (const invalid of ["0", "50000", "99999", "1000001", "400k", "-400000"]) {
+      expect(() => decodeAntigravitySettings({ autoCompactWindow: invalid })).toThrow();
+    }
+  });
+
+  it("resolves configured autoCompactWindow threshold for an Antigravity instance", () => {
+    const instanceId = ProviderInstanceId.make("antigravity");
+    expect(
+      resolveAutoCompactThreshold(
+        {
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              config: { autoCompactWindow: "400000" },
+            },
+          },
+        },
+        instanceId,
+      ),
+    ).toBe(400_000);
+    expect(
+      resolveAutoCompactThreshold(
+        {
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              config: { autoCompactWindow: "" },
+            },
+          },
+        },
+        instanceId,
+      ),
+    ).toBeUndefined();
+    expect(resolveAutoCompactThreshold({ providerInstances: {} }, instanceId)).toBeUndefined();
+  });
+});

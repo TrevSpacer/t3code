@@ -15,6 +15,9 @@ import {
   TurnItemId,
 } from "./index.ts";
 import {
+  autoCompactThresholdOf,
+  idleCompactionOf,
+  isServerCompactionMessage,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
@@ -706,5 +709,42 @@ describe("thread stream text-delta contract", () => {
       threadId: ThreadId.make("thread-1"),
       acceptTextDeltas: true,
     });
+  });
+
+  it("distinguishes autoCompactThreshold server compactions from idle compactions", () => {
+    const autoMsg = {
+      role: "user",
+      text: "/compact",
+      attachments: [],
+      createdBy: "agent" as const,
+      creationSource: "server" as const,
+      autoCompactThreshold: 400_000,
+    };
+    expect(autoCompactThresholdOf(autoMsg)).toBe(400_000);
+    expect(idleCompactionOf(autoMsg)).toBeUndefined();
+    expect(isServerCompactionMessage(autoMsg)).toBe(true);
+
+    const idleMsg = {
+      role: "user",
+      text: "/compact",
+      attachments: [],
+      createdBy: "agent" as const,
+      creationSource: "server" as const,
+      idleCompaction: "beforeCacheExpires" as const,
+    };
+    expect(autoCompactThresholdOf(idleMsg)).toBeUndefined();
+    expect(idleCompactionOf(idleMsg)).toBe("beforeCacheExpires");
+    expect(isServerCompactionMessage(idleMsg)).toBe(true);
+
+    const manualMsg = {
+      role: "user",
+      text: "/compact",
+      attachments: [],
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    };
+    expect(autoCompactThresholdOf(manualMsg)).toBeUndefined();
+    expect(idleCompactionOf(manualMsg)).toBeUndefined();
+    expect(isServerCompactionMessage(manualMsg)).toBe(false);
   });
 });

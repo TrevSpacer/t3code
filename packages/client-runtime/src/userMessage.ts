@@ -21,7 +21,8 @@ import { imageMimeType } from "@t3tools/shared/image";
 import { isFileQuoteReviewComment } from "@t3tools/shared/reviewCommentFormat";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { videoMimeType } from "@t3tools/shared/video";
-import { msg } from "gt-i18n";
+import { formatTokens } from "@t3tools/shared/usageFormat";
+import { mSource, msg, type M } from "gt-i18n";
 
 /** The working row while T3 Code's own compaction runs. */
 export const IDLE_COMPACTING_LABELS = {
@@ -34,6 +35,18 @@ export const IDLE_COMPACTION_TITLES = {
   beforeCacheExpires: msg("Auto-compacted before cache expiry"),
   onReturn: msg("Context compacted before sending"),
 } satisfies Record<OrchestrationV2IdleCompaction, string>;
+
+/** The working row while threshold-triggered auto-compaction runs. */
+export const AUTO_COMPACTING_LABEL = msg("Auto-compacting…");
+
+/** Leads a finished threshold-triggered auto-compaction's token counts. */
+export function formatAutoCompactTitle(
+  threshold: number,
+  resolve: M = mSource,
+  locale?: string,
+): string {
+  return resolve(msg`Auto-compacted at ${{ tokens: formatTokens(threshold, locale) }} tokens`);
+}
 
 const LEGACY_AUTOMATION_PREFIX = /^\[Triggered by schedule task: [^\r\n]+\]\r?\n\r?\n/;
 const LEGACY_AUTOMATION_MESSAGE_ID = /^scheduled-task-message:(.+):\d+:(?:scheduled|manual)$/;

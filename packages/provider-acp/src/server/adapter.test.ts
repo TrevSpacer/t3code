@@ -2,7 +2,11 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { EnvironmentId, McpServerName, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 
-import { acpMcpContext, acpUnnamedTextEndsInsideCode } from "./adapter.ts";
+import {
+  acpMcpContext,
+  acpUnnamedTextEndsInsideCode,
+  acpWithAutoCompactThreshold,
+} from "./adapter.ts";
 
 describe("acpMcpContext", () => {
   it("reaches gateway-routed servers over the stdio bridge when the agent takes no HTTP", () => {
@@ -62,5 +66,52 @@ describe("acpUnnamedTextEndsInsideCode", () => {
     expect(acpUnnamedTextEndsInsideCode("I'll search **/*.ts for usages.")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("Checking")).toBe(false);
     expect(acpUnnamedTextEndsInsideCode("")).toBe(false);
+  });
+});
+
+describe("acpWithAutoCompactThreshold", () => {
+  it("stamps autoCompactThreshold only when positive and below maxTokens", () => {
+    expect(
+      acpWithAutoCompactThreshold({ usedTokens: 120_000, maxTokens: 1_048_576 }, 400_000),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_048_576,
+      autoCompactThreshold: 400_000,
+    });
+    expect(
+      acpWithAutoCompactThreshold({ usedTokens: 120_000, maxTokens: 200_000 }, 400_000),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 200_000,
+    });
+    expect(
+      acpWithAutoCompactThreshold({ usedTokens: 120_000, maxTokens: 1_048_576 }, undefined),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_048_576,
+    });
+    expect(acpWithAutoCompactThreshold({ usedTokens: 120_000, maxTokens: 1_048_576 }, 0)).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_048_576,
+    });
+    // Clearing or switching to a smaller-window model strips any stale inherited threshold.
+    expect(
+      acpWithAutoCompactThreshold(
+        { usedTokens: 120_000, maxTokens: 1_048_576, autoCompactThreshold: 400_000 },
+        undefined,
+      ),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 1_048_576,
+    });
+    expect(
+      acpWithAutoCompactThreshold(
+        { usedTokens: 120_000, maxTokens: 200_000, autoCompactThreshold: 400_000 },
+        400_000,
+      ),
+    ).toEqual({
+      usedTokens: 120_000,
+      maxTokens: 200_000,
+    });
   });
 });

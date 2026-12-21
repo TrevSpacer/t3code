@@ -48,6 +48,7 @@ import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { THREAD_DETAILS_PANEL_CHEVRON_CLASS } from "./threadDetailsPanelStyles";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import {
+  contextUsageTone,
   nextPoolReset,
   poolSources,
   resolveThreadDetailsLimits,
@@ -373,7 +374,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
-          tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+          tone={used === null ? null : contextUsageTone(usage.usedTokens, maxTokens, threshold)}
           tick={tick}
           muted
           value={

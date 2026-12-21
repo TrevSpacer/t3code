@@ -597,6 +597,10 @@ export interface AcpAdapterFlavor {
     selection: ModelSelection,
     session: AcpSessionRuntime.AcpSessionRuntimeStartResult,
   ) => number | undefined;
+  readonly getAutoCompactThreshold?: (
+    selection: ModelSelection,
+    usage: ThreadTokenUsageSnapshot,
+  ) => Effect.Effect<number | undefined>;
   readonly applyModelSelection?: (input: {
     readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
     readonly startResult: AcpSessionRuntime.AcpSessionRuntimeStartResult;
@@ -1143,6 +1147,25 @@ function forkFromTurnMetaFor(input: {
     return null;
   }
   return input.flavor.forkFromTurn.forkMeta(ref.nativeId);
+}
+
+export function acpWithAutoCompactThreshold(
+  usage: ThreadTokenUsageSnapshot,
+  threshold: number | undefined,
+): ThreadTokenUsageSnapshot {
+  if (
+    threshold === undefined ||
+    !Number.isSafeInteger(threshold) ||
+    threshold <= 0 ||
+    (usage.maxTokens !== undefined && threshold >= usage.maxTokens)
+  ) {
+    if (usage.autoCompactThreshold === undefined) return usage;
+    const { autoCompactThreshold: _cleared, ...rest } = usage;
+    return rest;
+  }
+  return usage.autoCompactThreshold === threshold
+    ? usage
+    : { ...usage, autoCompactThreshold: threshold };
 }
 
 function isCompactionMessage(message: ProviderAdapter.ProviderAdapterTurnMessage): boolean {
@@ -3834,16 +3857,23 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
 
         const emitProviderEvent = (event: ProviderAdapter.ProviderAdapterEvent) =>
           Queue.offer(events, event).pipe(Effect.asVoid);
-        const withModelContextWindow = Effect.fnUntraced(function* (
+        const withContextUsageMetadata = Effect.fnUntraced(function* (
           sessionId: string,
           usage: ThreadTokenUsageSnapshot,
         ) {
           if (sessionId !== (yield* Ref.get(activeSessionId))) return usage;
           const selection = yield* Ref.get(activeSelection);
           const setup = yield* Ref.get(activeSessionSetup);
-          if (selection === null || setup === null) return usage;
-          const maxTokens = flavor.getModelContextWindow?.(selection, setup);
-          return maxTokens === undefined ? usage : { ...usage, maxTokens };
+          const maxTokens =
+            selection !== null && setup !== null
+              ? flavor.getModelContextWindow?.(selection, setup)
+              : undefined;
+          const withMax = maxTokens === undefined ? usage : { ...usage, maxTokens };
+          if (selection === null || flavor.getAutoCompactThreshold === undefined) return withMax;
+          const threshold = yield* flavor
+            .getAutoCompactThreshold(selection, withMax)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          return acpWithAutoCompactThreshold(withMax, threshold);
         });
         const publishProviderThreadState = Effect.fnUntraced(function* (
           sessionId: string,
@@ -3898,7 +3928,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           const reportedUsage = flavor.extractContextUsage?.(notification);
           if (reportedUsage === undefined) return;
           const previous = (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId);
-          const usage = yield* withModelContextWindow(notification.sessionId, {
+          const usage = yield* withContextUsageMetadata(notification.sessionId, {
             ...previous,
             ...reportedUsage,
           });
@@ -8538,11 +8568,15 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             );
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
+              const usage = yield* withContextUsageMetadata(
+                notification.sessionId,
+                stateEvent.usage,
+              );
               yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
+                new Map(current).set(notification.sessionId, usage),
               );
               if (context?.nativeThreadId === notification.sessionId) {
-                context.contextUsage = stateEvent.usage;
+                context.contextUsage = usage;
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -11663,6 +11697,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             settledStatus === "completed" &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
+            const beforeTokenCount =
+              context.contextUsage?.usedTokens ??
+              (yield* Ref.get(contextUsageBySessionId)).get(context.nativeThreadId)?.usedTokens;
             context.contextUsage = null;
             yield* Ref.update(contextUsageBySessionId, (current) => {
               const updated = new Map(current);
@@ -11687,6 +11724,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 driver,
                 status: "completed",
                 title: "Context compacted",
+                ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
                 startedAt: context.startedAt,
                 completedAt: now,
                 updatedAt: now,
@@ -13975,7 +14013,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   const contextUsage =
                     replayedUsage === undefined
                       ? null
-                      : yield* withModelContextWindow(sessionId, replayedUsage);
+                      : yield* withContextUsageMetadata(sessionId, replayedUsage);
                   if (contextUsage !== null) {
                     yield* Ref.update(contextUsageBySessionId, (current) =>
                       new Map(current).set(sessionId, contextUsage),

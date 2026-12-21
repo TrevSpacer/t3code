@@ -746,6 +746,7 @@ interface CompactionMessageFields {
   readonly createdBy?: OrchestrationV2Actor | undefined;
   readonly creationSource?: OrchestrationV2CreationSource | undefined;
   readonly idleCompaction?: OrchestrationV2IdleCompaction | undefined;
+  readonly autoCompactThreshold?: number | undefined;
 }
 
 /** A prompt that only asks the provider to compact, so its turn is the compaction itself. */
@@ -825,11 +826,23 @@ export function idleCompactionOf(
   message: CompactionMessageFields,
 ): OrchestrationV2IdleCompaction | undefined {
   if (!isCompactionCommandMessage(message)) return undefined;
+  if (message.autoCompactThreshold !== undefined) return undefined;
   if (message.idleCompaction !== undefined) return message.idleCompaction;
   // Servers before `idleCompaction` marked their own as agent-created.
   return message.createdBy === "agent" && message.creationSource === "server"
     ? "beforeCacheExpires"
     : undefined;
+}
+
+/** Configured threshold that triggered T3 Code's turn-boundary `/compact`, or undefined. */
+export function autoCompactThresholdOf(message: CompactionMessageFields): number | undefined {
+  if (!isCompactionCommandMessage(message)) return undefined;
+  return message.autoCompactThreshold;
+}
+
+/** Whether T3 Code dispatched this `/compact` automatically (idle or threshold). */
+export function isServerCompactionMessage(message: CompactionMessageFields): boolean {
+  return idleCompactionOf(message) !== undefined || autoCompactThresholdOf(message) !== undefined;
 }
 
 export const OrchestrationV2RunStatus = Schema.Literals([
@@ -1735,6 +1748,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   senderThreadId: Schema.optional(ThreadId),
   linkedSender: Schema.optional(OrchestrationV2LinkedSender),
   idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
+  autoCompactThreshold: Schema.optional(PositiveInt),
   /**
    * The message is the script a provider-native workflow run executes, not prose. Clients show
    * the workflow's opening instead and keep the script behind a disclosure.
@@ -2218,6 +2232,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       senderThreadId: Schema.optional(ThreadId),
       linkedSender: Schema.optional(OrchestrationV2LinkedSender),
       idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
+      autoCompactThreshold: Schema.optional(PositiveInt),
       workflowScript: OrchestrationV2ConversationMessage.fields.workflowScript,
       freshContext: OrchestrationV2Run.fields.freshContext,
       inputIntent: OrchestrationV2UserMessageInputIntent,
@@ -3890,6 +3905,7 @@ export const OrchestrationV2Command = Schema.Union([
     senderThreadId: Schema.optional(ThreadId),
     linkedSender: Schema.optional(OrchestrationV2LinkedSender),
     idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
+    autoCompactThreshold: Schema.optional(PositiveInt),
     /** Start a new provider session without the thread's earlier context. Never steers. */
     freshContext: Schema.optional(Schema.Boolean),
     /** Asks the run for a result as data matching this JSON Schema. Never steers. */

@@ -74,7 +74,13 @@ import type {
   ScheduledTaskId,
   TurnItemId,
 } from "@t3tools/contracts";
-import { idleCompactionOf, isCompactionCommandMessage, RunId, ThreadId } from "@t3tools/contracts";
+import {
+  autoCompactThresholdOf,
+  idleCompactionOf,
+  isCompactionCommandMessage,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts";
 import {
   classifyToolActivity,
   collectToolFilePaths,
@@ -100,7 +106,12 @@ import {
 import * as DateTime from "effect/DateTime";
 import { mSource, msg, plural, part, type M, type Msg } from "gt-i18n";
 import { runStopReasonLabel } from "../contractLabels.ts";
-import { IDLE_COMPACTION_TITLES, IDLE_COMPACTING_LABELS } from "../userMessage.ts";
+import {
+  AUTO_COMPACTING_LABEL,
+  formatAutoCompactTitle,
+  IDLE_COMPACTION_TITLES,
+  IDLE_COMPACTING_LABELS,
+} from "../userMessage.ts";
 
 export type PendingApproval = ThreadPendingApproval;
 export type PendingUserInput = ThreadPendingUserInput;
@@ -164,6 +175,7 @@ export interface ThreadFeedMessage {
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: import("@t3tools/contracts").OrchestrationV2LinkedSender;
   readonly idleCompaction?: import("@t3tools/contracts").OrchestrationV2IdleCompaction;
+  readonly autoCompactThreshold?: number;
   readonly visibility: OrchestrationV2ProjectedTurnItem["visibility"];
   readonly sourceThreadId: ThreadId;
   readonly createdAt: string;
@@ -456,16 +468,28 @@ export function isContextCompactionActivityGroup(entry: ThreadFeedActivityGroup)
 export function threadFeedCompactionLabels(
   feed: ReadonlyArray<ThreadFeedEntry>,
   resolve: M = mSource,
+  locale?: string,
 ) {
   const labelsByRunId = new Map<RunId, { title: string; compacting: string }>();
   const labelsByEntryId = new Map<string, { title: string; compacting: string }>();
   const pendingResumeAgeByRunId = new Map<RunId, string>();
   for (const entry of feed) {
     const reason = entry.type === "message" ? idleCompactionOf(entry.message) : undefined;
+    const autoThreshold =
+      entry.type === "message" ? autoCompactThresholdOf(entry.message) : undefined;
     if (entry.type === "message" && entry.message.runId !== null && reason !== undefined) {
       labelsByRunId.set(entry.message.runId, {
         title: resolve(IDLE_COMPACTION_TITLES[reason]),
         compacting: resolve(IDLE_COMPACTING_LABELS[reason]),
+      });
+    } else if (
+      entry.type === "message" &&
+      entry.message.runId !== null &&
+      autoThreshold !== undefined
+    ) {
+      labelsByRunId.set(entry.message.runId, {
+        title: formatAutoCompactTitle(autoThreshold, resolve, locale),
+        compacting: resolve(AUTO_COMPACTING_LABEL),
       });
     } else if (entry.type === "activity-group" && entry.runId !== null) {
       if (isContextCompactionActivityGroup(entry)) {
@@ -3615,6 +3639,9 @@ export function buildThreadFeed(
                 ...(item.senderThreadId ? { senderThreadId: item.senderThreadId } : {}),
                 ...(item.linkedSender ? { linkedSender: item.linkedSender } : {}),
                 ...(item.idleCompaction ? { idleCompaction: item.idleCompaction } : {}),
+                ...(item.autoCompactThreshold !== undefined
+                  ? { autoCompactThreshold: item.autoCompactThreshold }
+                  : {}),
               }
             : {}),
           visibility: row.visibility,
