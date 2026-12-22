@@ -230,6 +230,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
   const eventsQueue = yield* Queue.unbounded<AcpSessionRuntimeEvent>();
   const terminated = yield* Deferred.make<never, EffectAcpErrors.AcpError>();
   let activePromptCancelled: Deferred.Deferred<EffectAcpSchema.PromptResponse> | undefined;
+  let inFlightPromptCount = 0;
   const configOptionsRef = yield* SubscriptionRef.make<
     ReadonlyArray<EffectAcpSchema.SessionConfigOption>
   >(options.configOptions ?? []);
@@ -591,6 +592,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
     ...(options.terminateProcessGroup === undefined
       ? {}
       : { terminateProcessGroup: options.terminateProcessGroup }),
+    hasInFlightPrompt: () => Effect.sync(() => inFlightPromptCount > 0),
     prompt: Effect.fn("AcpTesting.prompt")(function* (
       payload: Omit<EffectAcpSchema.PromptRequest, "sessionId">,
       promptOptions?: {
@@ -598,6 +600,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
         readonly released?: Deferred.Deferred<void>;
       },
     ) {
+      inFlightPromptCount += 1;
       prompts.push(payload);
       if (options.manualDispatch !== true && promptOptions?.dispatched !== undefined) {
         yield* Deferred.succeed(promptOptions.dispatched, undefined);
@@ -616,6 +619,7 @@ export const makeFakeAcpRuntime = Effect.fn("AcpTesting.makeFakeAcpRuntime")(fun
       ).pipe(
         Effect.ensuring(
           Effect.sync(() => {
+            inFlightPromptCount = Math.max(0, inFlightPromptCount - 1);
             if (activePromptCancelled === promptCancelled) activePromptCancelled = undefined;
           }),
         ),

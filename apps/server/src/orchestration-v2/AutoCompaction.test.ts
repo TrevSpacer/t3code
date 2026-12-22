@@ -20,6 +20,8 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -32,6 +34,7 @@ import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const NOW_MS = Date.parse("2026-12-20T23:00:00.000Z");
@@ -354,6 +357,7 @@ function makeRuntime(options: {
   readonly advertisesCompact: boolean;
   readonly instanceId?: ProviderInstanceId;
   readonly driver?: ProviderDriverKind;
+  readonly liveSession?: Partial<ProviderAdapter.ProviderAdapterSessionRuntime>;
   readonly onDispatch?: (
     command: Extract<
       Parameters<Orchestrator.OrchestratorV2Shape["dispatch"]>[0],
@@ -399,8 +403,29 @@ function makeRuntime(options: {
           }),
         ).pipe(Layer.provide(baseRuntime));
 
+  const wrappedSessionManager =
+    options.liveSession === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          Effect.gen(function* () {
+            const inner = yield* ProviderSessionManager.ProviderSessionManagerV2;
+            const liveRuntime =
+              options.liveSession as ProviderAdapter.ProviderAdapterSessionRuntime;
+            return ProviderSessionManager.ProviderSessionManagerV2.of({
+              ...inner,
+              get: () => Effect.succeedSome(liveRuntime),
+            });
+          }),
+        ).pipe(Layer.provide(baseRuntime));
+  // Provide the wrapped session manager to Orchestrator too when testing atomic dispatch guards.
+  const runtimeWithSessions =
+    options.liveSession === undefined
+      ? baseRuntime
+      : Layer.mergeAll(baseRuntime, wrappedSessionManager);
+
   return Layer.mergeAll(
-    baseRuntime,
+    runtimeWithSessions,
     ServerSettings.layerTest(options.settings),
     makeMockProviderRegistry(options.advertisesCompact, {
       instanceId: effectiveInstanceId,
@@ -859,6 +884,242 @@ describe("AutoCompactionService", () => {
         expect(yield* runCase(1_000_000, 420_000, 40)).toEqual([]);
         // 20% of 200k = 40k (< 67k Claude native floor): AutoCompactionService dispatches turn-end /compact.
         expect(yield* runCase(200_000, 45_000, 20)).toEqual([40_000]);
+      }),
+  );
+
+  it.effect(
+    "skips auto-compact dispatch when the live provider session still has pending background work",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 450_000 });
+        let dispatches = 0;
+        const done = yield* Deferred.make<void>();
+        const tracer = Tracer.make({
+          span(options) {
+            const span = new Tracer.NativeSpan(options);
+            const end = span.end.bind(span);
+            span.end = (...args) => {
+              end(...args);
+              if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                Deferred.doneUnsafe(done, Effect.void);
+              }
+            };
+            return span;
+          },
+        });
+        const layer = makeRuntime({
+          advertisesCompact: true,
+          liveSession: {
+            hasPendingBackgroundWork: Effect.succeed(true),
+          },
+          settings: {
+            providerInstances: {
+              [instanceId]: { driver, enabled: true, config: {} },
+            },
+            compactionRules: [{ id: "global", threshold: { kind: "tokens", tokens: 400_000 } }],
+          },
+          onDispatch: () => {
+            dispatches += 1;
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events: seedEvents(data) });
+          const service = yield* AutoCompactionService.make;
+          yield* service.start();
+          yield* Effect.yieldNow;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("e-done-busy-session"),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: at(),
+                payload: data.runs[0]!,
+              },
+            ],
+          });
+          yield* Deferred.await(done);
+        }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+
+        expect(dispatches).toBe(0);
+      }),
+  );
+
+  it.effect(
+    "skips auto-compact when blocksAutoCompaction is true or fails, and dispatches once idle",
+    () =>
+      Effect.gen(function* () {
+        const runWithProbe = (probe: Effect.Effect<boolean>) =>
+          Effect.gen(function* () {
+            const data = makeRecords({ usedTokens: 450_000 });
+            let dispatches = 0;
+            const done = yield* Deferred.make<void>();
+            const tracer = Tracer.make({
+              span(options) {
+                const span = new Tracer.NativeSpan(options);
+                const end = span.end.bind(span);
+                span.end = (...args) => {
+                  end(...args);
+                  if (span.name === "AutoCompactionService.compactIfOverThreshold") {
+                    Deferred.doneUnsafe(done, Effect.void);
+                  }
+                };
+                return span;
+              },
+            });
+            const layer = makeRuntime({
+              advertisesCompact: true,
+              liveSession: {
+                hasPendingBackgroundWork: Effect.succeed(false),
+                blocksAutoCompaction: () => probe,
+              },
+              settings: {
+                providerInstances: {
+                  [instanceId]: { driver, enabled: true, config: {} },
+                },
+                compactionRules: [{ id: "global", threshold: { kind: "tokens", tokens: 400_000 } }],
+              },
+              onDispatch: () => {
+                dispatches += 1;
+              },
+            });
+
+            yield* Effect.gen(function* () {
+              const sink = yield* EventSink.EventSinkV2;
+              yield* sink.write({ events: seedEvents(data) });
+              const service = yield* AutoCompactionService.make;
+              yield* service.start();
+              yield* Effect.yieldNow;
+              yield* sink.write({
+                events: [
+                  {
+                    id: EventId.make("e-done-probe"),
+                    type: "run.updated",
+                    threadId,
+                    runId,
+                    occurredAt: at(),
+                    payload: data.runs[0]!,
+                  },
+                ],
+              });
+              yield* Deferred.await(done);
+            }).pipe(Effect.provide(layer), Effect.withTracer(tracer));
+            return dispatches;
+          });
+
+        // Open wire prompt / pending reply blocks auto-compact even when background work is false.
+        expect(yield* runWithProbe(Effect.succeed(true))).toBe(0);
+        // Probe failure fails closed rather than risking interrupting live work.
+        expect(yield* runWithProbe(Effect.die("probe failed"))).toBe(0);
+        // Once truly idle, auto-compact dispatches cleanly.
+        expect(yield* runWithProbe(Effect.succeed(false))).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "atomically drops auto-compact dispatch in Orchestrator when the live session blocks compaction",
+    () =>
+      Effect.gen(function* () {
+        const data = makeRecords({ usedTokens: 450_000 });
+        let blocked = true;
+        const providerSessionId = ProviderSessionId.make("session-1");
+        const adapter = {
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+          openSession: () =>
+            Effect.succeed({
+              instanceId,
+              driver,
+              providerSessionId,
+              providerSession: {
+                id: providerSessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "ready",
+                cwd: "/tmp",
+                model: "gemini-4-neon",
+                capabilities: CodexProviderCapabilities,
+                createdAt: at(-30_000),
+                updatedAt: at(-30_000),
+                lastError: null,
+              },
+              events: Stream.never,
+              blocksAutoCompaction: () => Effect.sync(() => blocked),
+              ensureThread: () => Effect.die("unused"),
+              resumeThread: () => Effect.die("unused"),
+              forkThread: () => Effect.die("unused"),
+              startTurn: () => Effect.die("unused"),
+              steerTurn: () => Effect.die("unused"),
+              interruptTurn: () => Effect.die("unused"),
+              respondToRequest: () => Effect.die("unused"),
+              close: Effect.void,
+            } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+        } as unknown as Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0][number];
+        const baseRuntime = ProviderReplayHarness.layerWithRegistry(
+          { name: "auto-compaction-atomic-live" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          {
+            databaseLayer: SqlitePersistence.layerMemory,
+            runEffectWorker: false,
+          },
+        );
+
+        const result = yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          yield* sink.write({ events: seedEvents(data) });
+          yield* sessions.open({
+            threadId,
+            providerSessionId,
+            modelSelection: { instanceId, model: "gemini-4-neon" },
+            runtimePolicy: {
+              cwd: "/tmp",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+          });
+
+          // While the live session reports active work, Orchestrator drops the auto-compact command.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:auto-compact:${threadId}:${runId}:blocked`),
+            messageId: MessageId.make(`auto-compact:${threadId}:${runId}:blocked`),
+            threadId,
+            text: "/compact",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            autoCompactThreshold: 400_000,
+            dispatchMode: { type: "start_immediately" },
+          });
+          const runsWhileBlocked = (yield* store.getThreadRecords(threadId, ["runs"])).runs.length;
+
+          // Once the live session goes idle, Orchestrator accepts the auto-compact command.
+          blocked = false;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:auto-compact:${threadId}:${runId}:idle`),
+            messageId: MessageId.make(`auto-compact:${threadId}:${runId}:idle`),
+            threadId,
+            text: "/compact",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            autoCompactThreshold: 400_000,
+            dispatchMode: { type: "start_immediately" },
+          });
+          const runsAfterIdle = (yield* store.getThreadRecords(threadId, ["runs"])).runs.length;
+          return { runsWhileBlocked, runsAfterIdle };
+        }).pipe(Effect.provide(baseRuntime));
+
+        expect(result).toEqual({ runsWhileBlocked: 1, runsAfterIdle: 2 });
       }),
   );
 });

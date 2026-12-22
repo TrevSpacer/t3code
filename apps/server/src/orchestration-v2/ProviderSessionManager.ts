@@ -356,6 +356,32 @@ export interface ProviderSessionManagerV2Shape {
   ) => Stream.Stream<OrchestrationV2PromptSuggestion>;
 }
 
+/**
+ * True when the live session for `providerThread` holds active work that server-initiated
+ * compaction would interrupt (an open foreground turn, unsettled wire prompt, pending reply, or
+ * pending background work). Fails closed when the probe fails; returns false when no session is
+ * currently open.
+ */
+export const sessionBlocksAutoCompaction = Effect.fn(
+  "ProviderSessionManager.sessionBlocksAutoCompaction",
+)(function* (
+  sessions: Pick<ProviderSessionManagerV2Shape, "get">,
+  providerThread: OrchestrationV2ProviderThread,
+) {
+  if (providerThread.providerSessionId === null) return false;
+  const session = yield* sessions
+    .get(providerThread.providerSessionId)
+    .pipe(Effect.orElseSucceed(() => Option.none()));
+  if (Option.isNone(session)) return false;
+  const runtime = session.value;
+  const probe =
+    runtime.blocksAutoCompaction?.(providerThread) ??
+    runtime.hasPendingBackgroundWorkForThread?.(providerThread, { includeSubagents: true }) ??
+    runtime.hasPendingBackgroundWork;
+  if (probe === undefined) return false;
+  return yield* probe.pipe(Effect.catchCause(() => Effect.succeed(true)));
+});
+
 export class ProviderSessionManagerV2 extends Context.Service<
   ProviderSessionManagerV2,
   ProviderSessionManagerV2Shape

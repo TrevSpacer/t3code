@@ -13976,6 +13976,32 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       subagent.rootSessionId === providerThread.nativeThreadRef?.nativeId,
                   ),
                 ),
+          blocksAutoCompaction: Effect.fn("AcpAdapter.blocksAutoCompaction")(function* (
+            providerThread: OrchestrationV2ProviderThread,
+          ) {
+            const active = yield* Ref.get(activeTurn);
+            if (active !== null && !active.finalized) return true;
+            if (yield* sessionHasPendingBackgroundWork) return true;
+            const nativeId =
+              providerThread.nativeThreadRef?.nativeId ?? (yield* Ref.get(activeSessionId));
+            if (nativeId === null) return false;
+            if (
+              runtime?.hasInFlightPrompt !== undefined &&
+              (yield* runtime.hasInFlightPrompt(nativeId))
+            ) {
+              return true;
+            }
+            if (
+              flavor.hasPendingReply !== undefined &&
+              (yield* flavor.hasPendingReply(nativeId).pipe(
+                Effect.timeout(PROMPT_OUTCOME_CHECK_TIMEOUT),
+                Effect.orElseSucceed(() => true),
+              ))
+            ) {
+              return true;
+            }
+            return false;
+          }),
           ensureThread: Effect.fn("AcpAdapter.ensureThread")(
             function* (threadInput: ProviderAdapter.ProviderAdapterEnsureThreadInput) {
               return yield* runtimeTransitionPermit.withPermit(

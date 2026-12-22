@@ -249,7 +249,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
-import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
+import { ProviderSessionManagerV2, sessionBlocksAutoCompaction } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
@@ -8802,13 +8802,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               (message) => message.id === run.delegatedCompletion?.delivery?.messageId,
             )),
       );
-    if (
+    const activeProviderThreadForCompaction =
+      command.idleCompaction === "beforeCacheExpires" || command.autoCompactThreshold !== undefined
+        ? projection.providerThreads.find(
+            (candidate) => candidate.id === projection.thread.activeProviderThreadId,
+          )
+        : undefined;
+    const isServerCompactionBlockedByProjection =
       (command.idleCompaction === "beforeCacheExpires" &&
         (idleCompactionWindow(projection, DateTime.toEpochMillis(yield* DateTime.now)) === null ||
           hasBusyOrPendingDeliveryRun())) ||
       (command.autoCompactThreshold !== undefined &&
         (autoCompactionTarget(projection, command.autoCompactThreshold) === null ||
-          hasBusyOrPendingDeliveryRun()))
+          hasBusyOrPendingDeliveryRun()));
+    if (
+      isServerCompactionBlockedByProjection ||
+      (activeProviderThreadForCompaction !== undefined &&
+        (yield* sessionBlocksAutoCompaction(providerSessions, activeProviderThreadForCompaction)))
     ) {
       yield* emit(
         events,

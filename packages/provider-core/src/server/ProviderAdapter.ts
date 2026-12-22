@@ -886,6 +886,14 @@ export interface ProviderAdapterSessionRuntime {
     options?: { readonly includeSubagents?: boolean },
   ) => Effect.Effect<boolean>;
   /**
+   * True when the live session still holds active work that server-initiated compaction would
+   * interrupt (an open foreground turn, unsettled wire prompt, pending reply, or background work).
+   * Callers fall back to `hasPendingBackgroundWorkForThread` / `hasPendingBackgroundWork` when absent.
+   */
+  readonly blocksAutoCompaction?: (
+    providerThread: OrchestrationV2ProviderThread,
+  ) => Effect.Effect<boolean>;
+  /**
    * Set only if all session background tasks and tool calls end with its process. Releasing the
    * session then clears its task roster and interrupts its open tool calls; otherwise threads
    * must keep Waiting.

@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -20,6 +21,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { autoCompactionTarget } from "./AutoCompaction.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
 // Claude Code compacts 33,000 tokens below CLAUDE_CODE_AUTO_COMPACT_WINDOW (floor 100,000),
 // so Claude handles resolved thresholds >= 67,000 natively without turn-end /compact.
@@ -35,6 +37,9 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const providers = yield* ProviderRegistry.ProviderRegistry;
+  const providerSessions = yield* Effect.serviceOption(
+    ProviderSessionManager.ProviderSessionManagerV2,
+  );
 
   const compactIfOverThreshold = Effect.fn("AutoCompactionService.compactIfOverThreshold")(
     function* (
@@ -140,6 +145,20 @@ export const make = Effect.gen(function* () {
       if (
         !latestRun?.checkpointId &&
         (yield* orchestrator.hasUnsettledCheckpointCapture(threadId))
+      ) {
+        return;
+      }
+
+      const activeProviderThread = records.providerThreads.find(
+        (candidate) => candidate.id === thread.activeProviderThreadId,
+      );
+      if (
+        Option.isSome(providerSessions) &&
+        activeProviderThread !== undefined &&
+        (yield* ProviderSessionManager.sessionBlocksAutoCompaction(
+          providerSessions.value,
+          activeProviderThread,
+        ))
       ) {
         return;
       }

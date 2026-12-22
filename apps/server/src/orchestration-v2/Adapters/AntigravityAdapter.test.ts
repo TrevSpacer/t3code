@@ -4031,4 +4031,129 @@ describe("AntigravityAdapter forwarded child tool calls", () => {
         assert.isNull(usageAfterCompact);
       }).pipe(Effect.provide(layerSession)),
   );
+
+  it.effect(
+    "blocks auto-compaction while an unsettled wire prompt or pending mid-turn reply is active, then allows it once idle",
+    () =>
+      Effect.gen(function* () {
+        const promptDone = yield* Deferred.make<void>();
+        const promptStarted = yield* Deferred.make<void>();
+        let pendingReply = false;
+
+        const agy = yield* openAgyHarness({
+          agentVersion: "1.6.0",
+          flavorOverrides: {
+            hasPendingReply: () => Effect.sync(() => pendingReply),
+          },
+          runtime: {
+            onPrompt: Effect.fn("blocksAutoCompact.onPrompt")(function* (_payload, _opts, ctrl) {
+              yield* Deferred.succeed(promptStarted, undefined);
+              yield* ctrl.emitSessionUpdate(u.msg("Working..."));
+              yield* Deferred.await(promptDone);
+              yield* ctrl.emitSessionUpdate(AGY_USAGE);
+              return END_TURN;
+            }),
+          },
+        });
+
+        const blocks = () =>
+          agy.harness.session.blocksAutoCompaction!(agy.thread.currentProviderThread());
+
+        // Idle before any turn starts.
+        assert.isFalse(yield* blocks());
+
+        // Active turn with open wire session/prompt blocks auto-compaction.
+        const turn = yield* agy.thread.startTurn("long task");
+        yield* Deferred.await(promptStarted);
+        assert.isTrue(yield* blocks());
+
+        // Even if the wire prompt finishes, a pending reply (e.g. mid-turn CHECKPOINT) still blocks.
+        pendingReply = true;
+        yield* Deferred.succeed(promptDone, undefined);
+        yield* Effect.yieldNow;
+        assert.isTrue(yield* blocks());
+
+        // Once the pending reply finishes and emits its closing usage update, the turn finalizes.
+        pendingReply = false;
+        yield* agy.controller().emitSessionUpdate(AGY_USAGE);
+        yield* TestClock.adjust("3 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+        assert.isFalse(yield* blocks());
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "keeps blocking auto-compaction after a turn detaches while the underlying wire session/prompt is still open",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-agy-blocks-detached-");
+        const wirePromptSettled = yield* Deferred.make<void>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          agentVersion: "1.6.0",
+          runtime: {
+            onPrompt: Effect.fn("detachedBlocksCompact.onPrompt")(
+              function* (_payload, _opts, ctrl) {
+                const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                  ctrl.emitSessionUpdate(
+                    normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                  );
+                yield* emitNorm({
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_long",
+                  kind: "execute",
+                  title: "cargo test",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "cargo test", WaitMsBeforeAsync: 10000 },
+                });
+                yield* emitNorm(u.msg("Running tests in background."));
+                yield* profile.writePlannerStep(0, { status: 3 });
+                yield* emitNorm(AGY_USAGE);
+                yield* Deferred.await(wirePromptSettled);
+                return END_TURN;
+              },
+            ),
+          },
+        });
+
+        const turn = yield* agy.thread.startTurn("run tests");
+        yield* agy.harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage !== null,
+        );
+        // Trigger retireFinishedSilentPrompt so the turn detaches and finalizes while the wire prompt stays open.
+        yield* TestClock.adjust("11 seconds");
+        assert.equal((yield* turn.awaitTerminal()).status, "completed");
+
+        const blocks = () =>
+          agy.harness.session.blocksAutoCompaction!(agy.thread.currentProviderThread());
+        // Detached turn with a running command and open wire prompt blocks auto-compaction.
+        assert.isTrue(yield* blocks());
+
+        // Even after the background command completes (and any wake is cleared), the still-open
+        // wire session/prompt continues to block auto-compaction.
+        yield* agy.send(
+          u.cmdDone({
+            toolCallId: "call_long",
+            kind: "execute",
+            title: "cargo test",
+            rawInput: { CommandLine: "cargo test", WaitMsBeforeAsync: 10000 },
+          }),
+        );
+        yield* agy.harness.awaitEventOf(
+          "turn_item.updated",
+          (e) =>
+            e.turnItem.nativeItemRef?.nativeId === "call_long" && e.turnItem.status === "completed",
+        );
+        for (const offer of agy.offers) {
+          yield* offer.onRunEndedWithoutStarting?.() ?? Effect.void;
+        }
+        assert.isTrue(yield* blocks());
+
+        // Once the wire prompt itself settles, auto-compaction is unblocked.
+        yield* Deferred.succeed(wirePromptSettled, undefined);
+        yield* Queue.take(agy.promptCallbacks);
+        assert.isFalse(yield* blocks());
+      }).pipe(Effect.provide(layerSession)),
+  );
 });

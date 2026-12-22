@@ -905,6 +905,166 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       }),
   );
 
+  it.effect(
+    "treats mid-turn internal CHECKPOINT steps as pending reply, but not explicit /compact checkpoints",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-pending-ckpt-" });
+        const writeTranscript = (lines: ReadonlyArray<Record<string, unknown>>) => {
+          const file = path.join(
+            profile,
+            "antigravity-acp",
+            "brain",
+            ROOT,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          );
+          return fs
+            .makeDirectory(path.dirname(file), { recursive: true })
+            .pipe(
+              Effect.andThen(
+                fs.writeFileString(
+                  file,
+                  `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`,
+                ),
+              ),
+            );
+        };
+        const pending = () =>
+          readAntigravityPendingReply({ profileDirectory: profile, sessionId: ROOT });
+
+        // Mid-turn internal compaction after tool output (GENERIC -> CHECKPOINT) immediately
+        // continues to PLANNER_RESPONSE and must keep the turn open.
+        yield* writeTranscript([
+          { step_index: 10, type: "GENERIC", status: "DONE", content: "All checks passed" },
+          {
+            step_index: 11,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        // Mid-turn internal compaction after a wake message (SYSTEM_MESSAGE -> CHECKPOINT) also continues.
+        yield* writeTranscript([
+          {
+            step_index: 12,
+            type: "SYSTEM_MESSAGE",
+            status: "DONE",
+            content: "priority=MESSAGE_PRIORITY_HIGH wake",
+          },
+          {
+            step_index: 13,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        // Compaction triggered right after a normal user prompt still awaits the assistant reply.
+        yield* writeTranscript([
+          {
+            step_index: 14,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: "<USER_REQUEST>\nFix the bug\n</USER_REQUEST>",
+          },
+          {
+            step_index: 15,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+
+        // Explicit /compact (USER_INPUT /compact -> CHECKPOINT) completes with no further reply.
+        yield* writeTranscript([
+          {
+            step_index: 16,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content:
+              "<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time\n</ADDITIONAL_METADATA>",
+          },
+          {
+            step_index: 17,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(false);
+
+        // Explicit /compact with trailing instructions also completes with no further reply.
+        yield* writeTranscript([
+          {
+            step_index: 18,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            status: "DONE",
+            content: "<USER_REQUEST>\n/compact preserve test failures\n</USER_REQUEST>",
+          },
+          {
+            step_index: 19,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(false);
+
+        // Failed/canceled CHECKPOINT or lone CHECKPOINT with no predecessor fails closed.
+        yield* writeTranscript([
+          { step_index: 20, type: "GENERIC", status: "DONE", content: "ok" },
+          { step_index: 21, source: "SYSTEM", type: "CHECKPOINT", status: "ERROR", content: "err" },
+        ]);
+        expect(yield* pending()).toBe(false);
+        yield* writeTranscript([
+          {
+            step_index: 0,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(false);
+
+        // Past a >64 KiB prefix, still reads both the penultimate step and trailing CHECKPOINT.
+        const filler = {
+          step_index: 0,
+          type: "GENERIC",
+          status: "DONE",
+          content: "x".repeat(8_000),
+        };
+        yield* writeTranscript([
+          ...Array.from({ length: 12 }, () => filler),
+          { step_index: 22, type: "GENERIC", status: "DONE", content: "ok" },
+          {
+            step_index: 23,
+            source: "SYSTEM",
+            type: "CHECKPOINT",
+            status: "DONE",
+            content: "# Resuming",
+          },
+        ]);
+        expect(yield* pending()).toBe(true);
+      }),
+  );
+
   it("maps Antigravity child transcript steps into standard thinking, tool, user, assistant, and error entries", () => {
     const transcript = [
       // Step 0 launch envelope is skipped (already projected as the child thread prompt).

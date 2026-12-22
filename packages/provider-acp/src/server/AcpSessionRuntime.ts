@@ -1114,6 +1114,8 @@ export class AcpSessionRuntime extends Context.Service<
       providerId: string,
     ) => Effect.Effect<EffectAcpSchema.DisableProviderResponse, EffectAcpErrors.AcpError>;
     readonly logout: Effect.Effect<EffectAcpSchema.LogoutResponse, EffectAcpErrors.AcpError>;
+    /** True while any wire `session/prompt` (including one released from foreground wait) is still open. */
+    readonly hasInFlightPrompt?: (sessionId?: string) => Effect.Effect<boolean>;
     /**
      * options.dispatched settles when cancel can target this prompt. options.released lets the
      * next prompt go out while this one's response is still held; it still resolves this call.
@@ -2917,6 +2919,19 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       ),
       Effect.andThen(runLoggedRequest("logout", {}, acp.agent.logout({}))),
     ),
+    hasInFlightPrompt: Effect.fn("AcpSessionRuntime.hasInFlightPrompt")(function* (
+      sessionId?: string,
+    ) {
+      const prompts = yield* Ref.get(inFlightPromptsRef);
+      if (prompts.size === 0) return false;
+      if (sessionId !== undefined) {
+        return hasInFlightPromptForSession(prompts, sessionId);
+      }
+      const startState = yield* Ref.get(startStateRef);
+      return startState._tag === "Started"
+        ? hasInFlightPromptForSession(prompts, startState.result.sessionId)
+        : prompts.size > 0;
+    }),
     prompt: (payload, promptOptions?) =>
       promptSerializationSemaphore
         .withPermit(
