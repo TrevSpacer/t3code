@@ -877,6 +877,16 @@ export interface AcpAdapterFlavor {
    */
   readonly promptInactivityTimeout?: Duration.Input;
   /**
+   * Recovers a silent upstream stream stall (no open tools, requests, subagents, or background
+   * work) by recycling the agent runtime, resuming the native session, and sending `resumePrompt`
+   * up to `maxRetries` times before retiring the turn as failed.
+   */
+  readonly promptStallRecovery?: {
+    readonly idleTimeout: Duration.Input;
+    readonly maxRetries: number;
+    readonly resumePrompt: string;
+  };
+  /**
    * After `usage_update` closes a reply while `session/prompt` stays silent, verify the native
    * outcome once this grace elapses and complete and recycle the runtime if the turn finished.
    */
@@ -1080,7 +1090,7 @@ export interface AcpAdapterOptions {
   readonly testHooks?: {
     readonly onDeferredFinalizeScheduled?: (debounce: Duration.Input) => Effect.Effect<void>;
     readonly onPromptInactivityCheck?: (
-      outcome: "done" | "rearm" | "retired",
+      outcome: "done" | "rearm" | "recovered" | "retired",
     ) => Effect.Effect<void>;
     /** `cancelAfterPromptStarts`: Stop is holding `session/cancel` until the prompt starts. */
     readonly onCancelHeld?: () => Effect.Effect<void>;
@@ -2196,6 +2206,10 @@ interface ActiveAcpTurn {
   promptSequence: number;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
+  /** Number of automatic idle-stream recovery restarts performed during this turn. */
+  stallRecoveryCount: number;
+  /** True once provider-managed background activity (such as a swarm worker) was observed in this turn. */
+  sawBackgroundActivity: boolean;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
@@ -3989,6 +4003,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           flavor.promptInactivityTimeout === undefined
             ? undefined
             : Duration.toMillis(flavor.promptInactivityTimeout);
+        const promptStallRecovery = flavor.promptStallRecovery;
+        const promptStallTimeoutMillis =
+          promptStallRecovery === undefined
+            ? undefined
+            : Duration.toMillis(promptStallRecovery.idleTimeout);
         const unsettledReplyVerifyGraceMillis =
           flavor.unsettledReplyVerifyGrace === undefined
             ? undefined
@@ -4353,6 +4372,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
         const reportProviderRetry = Effect.fnUntraced(function* (notice: {
           readonly sessionId: string;
           readonly failure: OrchestrationV2ProviderFailure;
+          readonly maxAttempts?: number | null;
         }) {
           const context = yield* Ref.get(activeTurn);
           if (
@@ -4368,7 +4388,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
             failure: notice.failure,
             retry: {
               attempt: (previous?.retry.attempt ?? 0) + 1,
-              maxAttempts: null,
+              maxAttempts: notice.maxAttempts ?? previous?.retry.maxAttempts ?? null,
               retryDelayMs: null,
             },
             startedAt: previous?.startedAt ?? (yield* DateTime.now),
@@ -12268,9 +12288,24 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           return false;
         });
 
+        const usesShortStallTimeout = (context: ActiveAcpTurn): boolean =>
+          promptStallTimeoutMillis !== undefined &&
+          !context.sawBackgroundActivity &&
+          context.lastBackgroundProgressTokens === undefined &&
+          !hasDeferredBackgroundWork(context) &&
+          !hasSurvivingBackgroundWork(context) &&
+          ![...context.backgroundCommands.values()].some((completion) => completion === null);
+
+        let watchPromptInactivity!: (
+          context: ActiveAcpTurn,
+          generation: number,
+          timeoutMillis: number,
+          dispatched: Deferred.Deferred<void, never>,
+        ) => Effect.Effect<void>;
+
         /**
-         * Holds the transition permit from the deadline check through process teardown,
-         * so Stop and the next turn see either a running prompt or a replaced runtime.
+         * Holds the transition permit from the deadline check through process teardown (or
+         * stall-recovery restart), so Stop and the next turn see consistent runtime state.
          */
         const retireInactivePrompt = Effect.fn("AcpAdapter.retireInactivePrompt")(function* (
           context: ActiveAcpTurn,
@@ -12278,8 +12313,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           timeoutMillis: number,
           dispatched: Deferred.Deferred<void, never>,
           activity: AcpPromptBackgroundActivity | undefined,
-        ) {
-          const retired = yield* runRuntimeCallbackAtGeneration(
+        ): Effect.fn.Return<"done" | "rearm" | "recovered" | "retired"> {
+          const decision = yield* runRuntimeCallbackAtGeneration(
             generation,
             Effect.gen(function* () {
               if (
@@ -12287,12 +12322,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 context.interrupted ||
                 context.promptDispatched !== dispatched
               )
-                return "done" as const;
-              if ((yield* Ref.get(activeTurn)) !== context) return "done" as const;
-              if (yield* Deferred.isDone(context.promptWireSettled)) return "done" as const;
+                return { _tag: "done" as const };
+              if ((yield* Ref.get(activeTurn)) !== context) return { _tag: "done" as const };
+              if (yield* Deferred.isDone(context.promptWireSettled)) {
+                return { _tag: "done" as const };
+              }
               const now = yield* Clock.currentTimeMillis;
-              if (context.lastProgressAt + timeoutMillis > now) return "rearm" as const;
               const previousTokens = context.lastBackgroundProgressTokens;
+              if (previousTokens !== undefined || activity !== undefined) {
+                context.sawBackgroundActivity = true;
+              }
               context.lastBackgroundProgressTokens = activity?.progressTokens;
               const backgroundAdvanced =
                 activity !== undefined &&
@@ -12302,15 +12341,16 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                   ));
               if (backgroundAdvanced || (yield* promptInactivityPaused(context))) {
                 context.lastProgressAt = now;
-                return "rearm" as const;
+                return { _tag: "rearm" as const };
               }
-              context.inactivityWatchdog = undefined;
-              openAgentRequests.clear();
-              yield* quarantineNativeTransportAtGeneration(generation);
-              yield* advanceRuntimeCallbackGeneration;
-              yield* requireRuntimeRestart;
-              yield* cancelPendingRuntimeRequests();
-              yield* terminalizeOpenForegroundTools(context, "failed");
+              const stallEligible = activity === undefined && usesShortStallTimeout(context);
+              const effectiveTimeoutMillis =
+                stallEligible && promptStallTimeoutMillis !== undefined
+                  ? Math.min(timeoutMillis, promptStallTimeoutMillis)
+                  : timeoutMillis;
+              if (context.lastProgressAt + effectiveTimeoutMillis > now) {
+                return { _tag: "rearm" as const };
+              }
               // Bounded: it runs under the transition permit that Stop and the next turn wait on.
               const checkPromptOutcome = context.inactivityOutcomeCheck;
               const recorded =
@@ -12328,27 +12368,223 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               // Retirement stops background work the last check still saw, so a finished reply
               // does not make the turn completed.
               const stopsBackgroundWork = context.lastBackgroundProgressTokens !== undefined;
+              const failed = recorded === "completed" ? undefined : recorded;
+              const nonRetryableRecorded =
+                failed !== undefined &&
+                (failed.failure.retryable !== true ||
+                  failed.threadDisposition === "broken" ||
+                  failed.failure.class === "usage_limit");
+              const canRecover =
+                recorded !== "completed" &&
+                !nonRetryableRecorded &&
+                stallEligible &&
+                promptStallRecovery !== undefined &&
+                context.stallRecoveryCount < promptStallRecovery.maxRetries &&
+                (canResumeSession || canLoadSession);
+              if (canRecover) {
+                context.stallRecoveryCount += 1;
+                const stallSeconds = Math.max(1, Math.round(effectiveTimeoutMillis / 1_000));
+                const recoveryFailure = makeProviderFailure({
+                  class: "transport_error",
+                  code: "STREAM_IDLE_TIMEOUT",
+                  message: `${flavor.runtimeHarness ?? driver} sent no response for ${stallSeconds}s; restarting session and continuing (attempt ${context.stallRecoveryCount}/${promptStallRecovery.maxRetries}).`,
+                  retryable: true,
+                });
+                yield* reportProviderRetry({
+                  sessionId: context.nativeThreadId,
+                  failure: recoveryFailure,
+                  maxAttempts: promptStallRecovery.maxRetries,
+                });
+                yield* closeTextStreams(context);
+                context.inactivityWatchdog = undefined;
+                openAgentRequests.clear();
+                yield* quarantineNativeTransportAtGeneration(generation);
+                yield* advanceRuntimeCallbackGeneration;
+                yield* requireRuntimeRestart;
+                yield* cancelPendingRuntimeRequests();
+                return {
+                  _tag: "recover" as const,
+                  attempt: context.stallRecoveryCount,
+                  idleTimeoutMillis: effectiveTimeoutMillis,
+                };
+              }
+              context.inactivityWatchdog = undefined;
+              openAgentRequests.clear();
+              yield* quarantineNativeTransportAtGeneration(generation);
+              yield* advanceRuntimeCallbackGeneration;
+              yield* requireRuntimeRestart;
+              yield* cancelPendingRuntimeRequests();
+              yield* terminalizeOpenForegroundTools(context, "failed");
               if (recorded === "completed" && !stopsBackgroundWork) {
                 yield* finalizeTurn(context, "completed");
-                return "retired" as const;
+                return { _tag: "retired" as const };
               }
-              const failed = recorded === "completed" ? undefined : recorded;
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
+              const fallbackFailure =
+                context.stallRecoveryCount > 0
+                  ? makeProviderFailure({
+                      class: "transport_error",
+                      code: "STREAM_IDLE_TIMEOUT",
+                      message: `${flavor.runtimeHarness ?? driver} stayed silent after ${context.stallRecoveryCount} automatic recovery ${context.stallRecoveryCount === 1 ? "attempt" : "attempts"}. Retry this turn.`,
+                      retryable: true,
+                    })
+                  : makeProviderFailure({
+                      class: "provider_error",
+                      message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
+                    });
               yield* finalizeTurn(
                 context,
                 "failed",
-                failed?.failure ??
-                  makeProviderFailure({
-                    class: "provider_error",
-                    message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
-                  }),
+                failed?.failure ?? fallbackFailure,
                 failed === undefined ? undefined : { threadDisposition: failed.threadDisposition },
               );
-              return "retired" as const;
+              return { _tag: "retired" as const };
             }),
           );
-          if (Option.isNone(retired) || retired.value !== "retired") {
-            return Option.getOrElse(retired, () => "done" as const);
+          if (Option.isNone(decision)) return "done" as const;
+          if (decision.value._tag === "recover") {
+            if (promptStallRecovery === undefined) return "done" as const;
+            const { attempt, idleTimeoutMillis } = decision.value;
+            yield* Effect.logWarning("orchestration-v2.acp-prompt-stall-recovering", {
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerTurnId: context.providerTurnId,
+              attempt,
+              maxRetries: promptStallRecovery.maxRetries,
+              idleTimeoutMillis,
+            });
+            const resumed = yield* Effect.exit(
+              Effect.gen(function* () {
+                yield* restartRuntimeAfterTeardownIfRequired(context.input.threadId);
+                const activated = yield* activateSession(
+                  context.nativeThreadId,
+                  context.input.threadId,
+                );
+                yield* Ref.set(activeSessionId, activated.sessionId);
+                yield* Ref.set(loadingSessionId, null);
+                yield* setActiveSessionSetup(activated);
+                yield* configureSession(
+                  activated,
+                  context.input.modelSelection,
+                  context.input.runtimePolicy,
+                ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
+                yield* Ref.set(activeSelection, context.input.modelSelection);
+                yield* Ref.set(activeInteractionMode, context.input.runtimePolicy.interactionMode);
+                if (flavor.cancelResumedSessionBeforeRestartContinuation === true) {
+                  yield* Ref.set(resumedSessionAwaitingFirstPrompt, null);
+                  yield* runtime.cancel.pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("orchestration-v2.acp-stall-recovery-cancel-failed", {
+                        driver,
+                        providerSessionId: input.providerSessionId,
+                        sessionId: context.nativeThreadId,
+                        cause,
+                      }),
+                    ),
+                  );
+                }
+                return activated;
+              }),
+            );
+            const nextGeneration = yield* Ref.get(runtimeCallbackGeneration);
+            if (Exit.isFailure(resumed)) {
+              yield* Effect.logWarning("orchestration-v2.acp-prompt-stall-recovery-failed", {
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerTurnId: context.providerTurnId,
+                attempt,
+                cause: resumed.cause,
+              });
+              const failedTurn = yield* runRuntimeCallbackAtGeneration(
+                nextGeneration,
+                Effect.gen(function* () {
+                  if (context.finalized || context.interrupted) return false;
+                  yield* requireRuntimeRestart;
+                  yield* terminalizeOpenForegroundTools(context, "failed");
+                  yield* finalizeTurn(
+                    context,
+                    "failed",
+                    makeProviderFailure({
+                      class: "transport_error",
+                      code: "STREAM_IDLE_TIMEOUT",
+                      message: `${flavor.runtimeHarness ?? driver} stalled and could not restart the session automatically. Retry this turn.`,
+                      retryable: true,
+                    }),
+                  );
+                  return true;
+                }),
+              );
+              if (Option.isSome(failedTurn) && failedTurn.value && runtimeScope !== undefined) {
+                yield* Scope.close(runtimeScope, Exit.void).pipe(Effect.ignore);
+              }
+              return "retired" as const;
+            }
+            const nextCheckPromptOutcome =
+              flavor.watchPromptOutcome === undefined
+                ? undefined
+                : yield* flavor.watchPromptOutcome(
+                    context.nativeThreadId,
+                    context.turnOutcomeCheck,
+                  );
+            const nextBackgroundTokens = (yield* readPromptBackgroundActivity(
+              context.nativeThreadId,
+            ))?.progressTokens;
+            const launched = yield* runRuntimeCallbackAtGeneration(
+              nextGeneration,
+              Effect.gen(function* () {
+                if (context.finalized || context.interrupted) return false;
+                if ((yield* Ref.get(activeTurn)) !== context) return false;
+                const nextDispatched = yield* Deferred.make<void, never>();
+                const nextWireSettled = yield* Deferred.make<void, never>();
+                const nextForegroundIdle = yield* Deferred.make<void, never>();
+                context.promptDispatched = nextDispatched;
+                context.promptWireSettled = nextWireSettled;
+                context.foregroundIdle = nextForegroundIdle;
+                context.inactivityOutcomeCheck = nextCheckPromptOutcome;
+                context.replyOpen = false;
+                context.promptSettled = false;
+                context.promptSettledStatus = null;
+                const resumedAt = yield* Clock.currentTimeMillis;
+                context.promptSentAt = resumedAt;
+                context.lastProgressAt = resumedAt;
+                context.lastBackgroundProgressTokens = nextBackgroundTokens;
+                context.inactivityWatchdog = yield* watchPromptInactivity(
+                  context,
+                  nextGeneration,
+                  timeoutMillis,
+                  nextDispatched,
+                ).pipe(Effect.forkIn(sessionScope));
+                const recoveryPrompt: ReadonlyArray<EffectAcpSchema.ContentBlock> = [
+                  { type: "text", text: promptStallRecovery.resumePrompt },
+                ];
+                yield* followPrompt(
+                  context,
+                  (superseded) =>
+                    sendPromptWhenIdle(
+                      context,
+                      () =>
+                        runtime.prompt(
+                          { prompt: recoveryPrompt },
+                          { dispatched: nextDispatched, released: nextForegroundIdle },
+                        ),
+                      superseded,
+                    ),
+                  {
+                    generation: nextGeneration,
+                    checkPromptOutcome: nextCheckPromptOutcome,
+                    promptParts: null,
+                    compactSession: undefined,
+                  },
+                ).pipe(Effect.forkIn(sessionScope));
+                return true;
+              }),
+            );
+            return Option.isSome(launched) && launched.value
+              ? ("recovered" as const)
+              : ("done" as const);
+          }
+          if (decision.value._tag !== "retired") {
+            return decision.value._tag;
           }
           yield* Effect.logWarning("orchestration-v2.acp-prompt-inactive", {
             driver,
@@ -12362,7 +12598,7 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           return "retired" as const;
         });
 
-        const watchPromptInactivity = Effect.fn("AcpAdapter.watchPromptInactivity")(function* (
+        watchPromptInactivity = Effect.fn("AcpAdapter.watchPromptInactivity")(function* (
           context: ActiveAcpTurn,
           generation: number,
           timeoutMillis: number,
@@ -12374,7 +12610,11 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           context.lastProgressAt = dispatchedAt;
           while (context.promptDispatched === dispatched) {
             const sliceStartedAt = yield* Clock.currentTimeMillis;
-            const remaining = context.lastProgressAt + timeoutMillis - sliceStartedAt;
+            const effectiveTimeoutMillis =
+              promptStallTimeoutMillis !== undefined && usesShortStallTimeout(context)
+                ? Math.min(timeoutMillis, promptStallTimeoutMillis)
+                : timeoutMillis;
+            const remaining = context.lastProgressAt + effectiveTimeoutMillis - sliceStartedAt;
             if (remaining > 0) {
               const slice = Math.min(remaining, ACP_PROMPT_INACTIVITY_SLICE_MILLIS);
               yield* Effect.sleep(Duration.millis(slice));
@@ -13228,6 +13468,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               outcomeResumed: false,
+              stallRecoveryCount: 0,
+              sawBackgroundActivity: false,
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
@@ -13449,6 +13691,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               context.lastBackgroundProgressTokens = (yield* readPromptBackgroundActivity(
                 requestedSessionId,
               ))?.progressTokens;
+              if (context.lastBackgroundProgressTokens !== undefined) {
+                context.sawBackgroundActivity = true;
+              }
               context.inactivityWatchdog = yield* watchPromptInactivity(
                 context,
                 promptGeneration,
@@ -13660,6 +13905,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                       context.lastBackgroundProgressTokens = (yield* readPromptBackgroundActivity(
                         context.nativeThreadId,
                       ))?.progressTokens;
+                      if (context.lastBackgroundProgressTokens !== undefined) {
+                        context.sawBackgroundActivity = true;
+                      }
                       context.inactivityWatchdog = yield* watchPromptInactivity(
                         context,
                         generation,

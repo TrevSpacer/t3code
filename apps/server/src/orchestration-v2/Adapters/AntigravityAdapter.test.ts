@@ -391,7 +391,7 @@ const openAgyHarness = Effect.fn("openAgyHarness")(function* (options: OpenAgyOp
   const scheduledFinalizes = yield* Queue.unbounded<Duration.Input>();
   const promptSettledWithBackgroundWork = yield* Queue.unbounded<void>();
   const promptCallbacks = yield* Queue.unbounded<void>();
-  const inactivityChecks = yield* Queue.unbounded<"done" | "rearm" | "retired">();
+  const inactivityChecks = yield* Queue.unbounded<"done" | "rearm" | "recovered" | "retired">();
   const parkedPollerAsleep = yield* Latch.make(false);
   const controllers: Array<FakeAcpRuntimeController> = [];
   let spawnCount = 0;
@@ -1378,6 +1378,182 @@ describe("AntigravityAdapter silent prompts", () => {
       const terminal = yield* turn.awaitTerminal();
       assert.equal(terminal.status, "completed", terminal.failure?.message);
     }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "recovers a stalled silent stream after 90s by restarting agy, resuming the session, and sending continue",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-recover-");
+        const toolDone = yield* Deferred.make<void>();
+        const resumedPrompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: (index) => ({
+            onPrompt: Effect.fn(`stallRecover.onPrompt.${index}`)(function* (payload, _o, ctrl) {
+              const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                ctrl.emitSessionUpdate(
+                  normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                );
+              if (index === 0) {
+                yield* emitNorm(
+                  u.tc("call_ssh", "Run ssh check", "execute", "in_progress", {
+                    CommandLine: "ssh tt02 hostname",
+                  }),
+                );
+                yield* emitNorm(u.tc("call_ssh", "Run ssh check", "execute", "completed"));
+                yield* Deferred.succeed(toolDone, undefined);
+                // Simulate Google SSE stream stalling silently past 90s.
+                return yield* Effect.never;
+              }
+              resumedPrompts.push(payload.prompt);
+              yield* emitNorm(u.msg("Recovered after restarting the stalled stream."));
+              yield* emitNorm(AGY_USAGE);
+              return END_TURN;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Check tt02 over ssh.");
+        yield* Deferred.await(toolDone);
+
+        // Still under the 90s stall threshold: no restart yet.
+        yield* TestClock.adjust("89 seconds");
+        assert.equal(agy.spawnCount(), 1);
+
+        // At 90s of complete silence with no open tool, T3 recovers automatically.
+        yield* TestClock.adjust("1 second");
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed", terminal.failure?.message);
+        assert.equal(agy.spawnCount(), 2);
+        assert.deepEqual(resumedPrompts, [[{ type: "text", text: "continue" }]]);
+        assert.include(
+          agy.harness.assistantText(turn),
+          "Recovered after restarting the stalled stream.",
+        );
+        const retryEvents = agy.harness
+          .eventsOf("turn_item.updated")
+          .filter((e) => e.turnItem.type === "error");
+        assert.isTrue(
+          retryEvents.some(
+            (e) =>
+              e.turnItem.type === "error" &&
+              e.turnItem.status === "running" &&
+              e.turnItem.failure.code === "STREAM_IDLE_TIMEOUT" &&
+              e.turnItem.retry?.attempt === 1 &&
+              e.turnItem.retry?.maxAttempts === 2,
+          ),
+        );
+        assert.isTrue(
+          retryEvents.some((e) => e.turnItem.type === "error" && e.turnItem.status === "completed"),
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "fails with retryable STREAM_IDLE_TIMEOUT after exhausting automatic stall recoveries",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-exhaust-");
+        const promptEntered = yield* Queue.unbounded<number>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: (index) => ({
+            onPrompt: () => Queue.offer(promptEntered, index).pipe(Effect.andThen(Effect.never)),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Check tt02.");
+        assert.equal(yield* Queue.take(promptEntered), 0);
+        yield* TestClock.adjust("90 seconds");
+        assert.equal(yield* Queue.take(promptEntered), 1);
+        assert.equal(agy.spawnCount(), 2);
+        yield* TestClock.adjust("90 seconds");
+        assert.equal(yield* Queue.take(promptEntered), 2);
+        assert.equal(agy.spawnCount(), 3);
+        yield* TestClock.adjust("90 seconds");
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.code, "STREAM_IDLE_TIMEOUT");
+        assert.equal(terminal.failure?.class, "transport_error");
+        assert.equal(terminal.failure?.retryable, true);
+        assert.equal(agy.spawnCount(), 3);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not trigger 90s stream stall recovery while a long-running tool is still active",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-tool-");
+        const toolStarted = yield* Deferred.make<void>();
+        const finishTool = yield* Deferred.make<void>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: () => ({
+            onPrompt: Effect.fn("stallTool.onPrompt")(function* (_p, _o, ctrl) {
+              const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                ctrl.emitSessionUpdate(
+                  normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                );
+              yield* emitNorm(
+                u.tc("call_long_ssh", "Run long ssh check", "execute", "in_progress", {
+                  CommandLine: "ssh tt02 long-job",
+                }),
+              );
+              yield* Deferred.succeed(toolStarted, undefined);
+              yield* Deferred.await(finishTool);
+              yield* emitNorm(u.tc("call_long_ssh", "Run long ssh check", "execute", "completed"));
+              yield* emitNorm(u.msg("Long ssh job finished."));
+              yield* emitNorm(AGY_USAGE);
+              return END_TURN;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Run long ssh check.");
+        yield* Deferred.await(toolStarted);
+        yield* TestClock.adjust("3 minutes");
+        assert.equal(agy.spawnCount(), 1);
+        yield* Deferred.succeed(finishTool, undefined);
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed", terminal.failure?.message);
+        assert.equal(agy.spawnCount(), 1);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "does not restart agy when the session log already recorded a quota error before going silent",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-quota-");
+        const logged = yield* Deferred.make<void>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: () => ({
+            onPrompt: Effect.fn("stallQuota.onPrompt")(function* () {
+              yield* profile.appendStep(
+                17,
+                3,
+                "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [map[reason:QUOTA_EXHAUSTED]]",
+              );
+              yield* Deferred.succeed(logged, undefined);
+              return yield* Effect.never;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Check quota.");
+        yield* Deferred.await(logged);
+        yield* TestClock.adjust("90 seconds");
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.class, "usage_limit");
+        assert.equal(agy.spawnCount(), 1);
+      }).pipe(Effect.provide(layerSession)),
   );
 });
 

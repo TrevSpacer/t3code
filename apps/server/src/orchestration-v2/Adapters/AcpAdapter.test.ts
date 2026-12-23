@@ -3445,7 +3445,7 @@ describe("AcpAdapter", () => {
       readonly runtime?: OpenAcpOptions["runtime"];
     } = {},
   ) {
-    const inactivityChecks = yield* Queue.unbounded<"done" | "rearm" | "retired">();
+    const inactivityChecks = yield* Queue.unbounded<"done" | "rearm" | "recovered" | "retired">();
     const acp = yield* openAcpHarness({
       ...(opts.runtimeMode === undefined ? {} : { runtimeMode: opts.runtimeMode }),
       flavor: {

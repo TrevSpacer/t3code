@@ -82,6 +82,12 @@ import {
 import { AntigravityProviderCapabilities } from "../../provider/acp/AntigravityConfig.ts";
 
 const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
+// Upstream Google SSE streams can hang silently until agy's hardcoded 5m0s timeout.
+// Healthy turns stream their first thought/message chunk within ~55s; recovering at 90s
+// avoids 5m-10m freezes while leaving long tools, approvals, subagents, and swarms untouched.
+const ANTIGRAVITY_STREAM_STALL_IDLE_TIMEOUT = "90 seconds";
+const ANTIGRAVITY_STREAM_STALL_MAX_RETRIES = 2;
+const ANTIGRAVITY_STREAM_STALL_RESUME_PROMPT = "continue";
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 // Updates agy sends only once it works on a prompt, unlike session metadata.
 const ANTIGRAVITY_PROMPT_ACTIVITY: ReadonlySet<string> = new Set([
@@ -501,6 +507,11 @@ export function makeAntigravityAcpAdapterFlavor(
     checksVersionAtHandshake: true,
     // Antigravity can leave a prompt open without updates; long tools and approvals pause this.
     promptInactivityTimeout: "15 minutes",
+    promptStallRecovery: {
+      idleTimeout: ANTIGRAVITY_STREAM_STALL_IDLE_TIMEOUT,
+      maxRetries: ANTIGRAVITY_STREAM_STALL_MAX_RETRIES,
+      resumePrompt: ANTIGRAVITY_STREAM_STALL_RESUME_PROMPT,
+    },
     geminiPromptUsage: true,
     ...(profileDirectory === undefined
       ? {}
