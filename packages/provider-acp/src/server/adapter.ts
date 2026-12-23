@@ -878,13 +878,16 @@ export interface AcpAdapterFlavor {
   readonly promptInactivityTimeout?: Duration.Input;
   /**
    * Recovers a silent upstream stream stall (no open tools, requests, subagents, or background
-   * work) by recycling the agent runtime, resuming the native session, and sending `resumePrompt`
-   * up to `maxRetries` times before retiring the turn as failed.
+   * work) by recycling the agent runtime, resuming the native session, and sending `resumePrompt`.
+   * `maxRetries` bounds consecutive silent recoveries without progress (reset once the recovered
+   * prompt emits activity); `maxTotalRetries` bounds total recoveries in a single turn.
    */
   readonly promptStallRecovery?: {
     readonly idleTimeout: Duration.Input;
     readonly maxRetries: number;
+    readonly maxTotalRetries?: number;
     readonly resumePrompt: string;
+    readonly restartBackoffs?: ReadonlyArray<Duration.Input>;
   };
   /**
    * After `usage_update` closes a reply while `session/prompt` stays silent, verify the native
@@ -2206,9 +2209,11 @@ interface ActiveAcpTurn {
   promptSequence: number;
   /** The turn already resent a prompt after a resumable outcome failure. */
   outcomeResumed: boolean;
-  /** Number of automatic idle-stream recovery restarts performed during this turn. */
-  stallRecoveryCount: number;
-  /** True once provider-managed background activity (such as a swarm worker) was observed in this turn. */
+  /** Consecutive automatic idle-stream recovery restarts without post-recovery progress. */
+  consecutiveStallRecoveryCount: number;
+  /** Total automatic idle-stream recovery restarts performed across this turn. */
+  totalStallRecoveryCount: number;
+  /** True while provider-managed background activity was observed and no subsequent foreground progress cleared it. */
   sawBackgroundActivity: boolean;
   /** Clock millis just before `session/prompt` was handed to the runtime. */
   promptSentAt: number | null;
@@ -4040,6 +4045,9 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               return;
             }
             context.lastProgressAt = yield* Clock.currentTimeMillis;
+            if (notification !== undefined) {
+              context.consecutiveStallRecoveryCount = 0;
+            }
           });
         const closeAgentRequest = (agentRequests: Set<string>, requestId: string) =>
           Effect.suspend(() =>
@@ -12374,26 +12382,30 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 (failed.failure.retryable !== true ||
                   failed.threadDisposition === "broken" ||
                   failed.failure.class === "usage_limit");
+              const maxConsecutiveRetries = promptStallRecovery?.maxRetries ?? 0;
+              const maxTotalRetries = promptStallRecovery?.maxTotalRetries ?? maxConsecutiveRetries;
               const canRecover =
                 recorded !== "completed" &&
                 !nonRetryableRecorded &&
                 stallEligible &&
                 promptStallRecovery !== undefined &&
-                context.stallRecoveryCount < promptStallRecovery.maxRetries &&
+                context.consecutiveStallRecoveryCount < maxConsecutiveRetries &&
+                context.totalStallRecoveryCount < maxTotalRetries &&
                 (canResumeSession || canLoadSession);
               if (canRecover) {
-                context.stallRecoveryCount += 1;
+                context.consecutiveStallRecoveryCount += 1;
+                context.totalStallRecoveryCount += 1;
                 const stallSeconds = Math.max(1, Math.round(effectiveTimeoutMillis / 1_000));
                 const recoveryFailure = makeProviderFailure({
                   class: "transport_error",
                   code: "STREAM_IDLE_TIMEOUT",
-                  message: `${flavor.runtimeHarness ?? driver} sent no response for ${stallSeconds}s; restarting session and continuing (attempt ${context.stallRecoveryCount}/${promptStallRecovery.maxRetries}).`,
+                  message: `${flavor.runtimeHarness ?? driver} sent no response for ${stallSeconds}s; restarting session and continuing (attempt ${context.consecutiveStallRecoveryCount}/${maxConsecutiveRetries}).`,
                   retryable: true,
                 });
                 yield* reportProviderRetry({
                   sessionId: context.nativeThreadId,
                   failure: recoveryFailure,
-                  maxAttempts: promptStallRecovery.maxRetries,
+                  maxAttempts: maxConsecutiveRetries,
                 });
                 yield* closeTextStreams(context);
                 context.inactivityWatchdog = undefined;
@@ -12404,7 +12416,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
                 yield* cancelPendingRuntimeRequests();
                 return {
                   _tag: "recover" as const,
-                  attempt: context.stallRecoveryCount,
+                  attempt: context.consecutiveStallRecoveryCount,
+                  totalAttempt: context.totalStallRecoveryCount,
                   idleTimeoutMillis: effectiveTimeoutMillis,
                 };
               }
@@ -12421,17 +12434,24 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               }
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
               const fallbackFailure =
-                context.stallRecoveryCount > 0
+                context.consecutiveStallRecoveryCount > 0
                   ? makeProviderFailure({
                       class: "transport_error",
                       code: "STREAM_IDLE_TIMEOUT",
-                      message: `${flavor.runtimeHarness ?? driver} stayed silent after ${context.stallRecoveryCount} automatic recovery ${context.stallRecoveryCount === 1 ? "attempt" : "attempts"}. Retry this turn.`,
+                      message: `${flavor.runtimeHarness ?? driver} stayed silent after ${context.consecutiveStallRecoveryCount} consecutive automatic recovery ${context.consecutiveStallRecoveryCount === 1 ? "attempt" : "attempts"}. Retry this turn.`,
                       retryable: true,
                     })
-                  : makeProviderFailure({
-                      class: "provider_error",
-                      message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
-                    });
+                  : context.totalStallRecoveryCount > 0
+                    ? makeProviderFailure({
+                        class: "transport_error",
+                        code: "STREAM_IDLE_TIMEOUT",
+                        message: `${flavor.runtimeHarness ?? driver} reached the limit of ${context.totalStallRecoveryCount} automatic stall recoveries in one turn. Retry this turn.`,
+                        retryable: true,
+                      })
+                    : makeProviderFailure({
+                        class: "provider_error",
+                        message: `${flavor.runtimeHarness ?? driver} sent nothing for ${minutes} ${minutes === 1 ? "minute" : "minutes"}, so T3 Code stopped the turn and restarted the agent. Send a message to continue.`,
+                      });
               yield* finalizeTurn(
                 context,
                 "failed",
@@ -12444,48 +12464,76 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
           if (Option.isNone(decision)) return "done" as const;
           if (decision.value._tag === "recover") {
             if (promptStallRecovery === undefined) return "done" as const;
-            const { attempt, idleTimeoutMillis } = decision.value;
+            const { attempt, totalAttempt, idleTimeoutMillis } = decision.value;
             yield* Effect.logWarning("orchestration-v2.acp-prompt-stall-recovering", {
               driver,
               providerSessionId: input.providerSessionId,
               providerTurnId: context.providerTurnId,
               attempt,
+              totalAttempt,
               maxRetries: promptStallRecovery.maxRetries,
+              maxTotalRetries:
+                promptStallRecovery.maxTotalRetries ?? promptStallRecovery.maxRetries,
               idleTimeoutMillis,
             });
-            const resumed = yield* Effect.exit(
-              Effect.gen(function* () {
-                yield* restartRuntimeAfterTeardownIfRequired(context.input.threadId);
-                const activated = yield* activateSession(
-                  context.nativeThreadId,
-                  context.input.threadId,
+            const attemptResume = Effect.gen(function* () {
+              yield* restartRuntimeAfterTeardownIfRequired(context.input.threadId);
+              const activated = yield* activateSession(
+                context.nativeThreadId,
+                context.input.threadId,
+              );
+              yield* Ref.set(activeSessionId, activated.sessionId);
+              yield* Ref.set(loadingSessionId, null);
+              yield* setActiveSessionSetup(activated);
+              yield* configureSession(
+                activated,
+                context.input.modelSelection,
+                context.input.runtimePolicy,
+              ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
+              yield* Ref.set(activeSelection, context.input.modelSelection);
+              yield* Ref.set(activeInteractionMode, context.input.runtimePolicy.interactionMode);
+              if (flavor.cancelResumedSessionBeforeRestartContinuation === true) {
+                yield* Ref.set(resumedSessionAwaitingFirstPrompt, null);
+                yield* runtime.cancel.pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.logWarning("orchestration-v2.acp-stall-recovery-cancel-failed", {
+                      driver,
+                      providerSessionId: input.providerSessionId,
+                      sessionId: context.nativeThreadId,
+                      cause,
+                    }),
+                  ),
                 );
-                yield* Ref.set(activeSessionId, activated.sessionId);
-                yield* Ref.set(loadingSessionId, null);
-                yield* setActiveSessionSetup(activated);
-                yield* configureSession(
-                  activated,
-                  context.input.modelSelection,
-                  context.input.runtimePolicy,
-                ).pipe(Effect.onError(() => Ref.set(activeSessionId, null)));
-                yield* Ref.set(activeSelection, context.input.modelSelection);
-                yield* Ref.set(activeInteractionMode, context.input.runtimePolicy.interactionMode);
-                if (flavor.cancelResumedSessionBeforeRestartContinuation === true) {
-                  yield* Ref.set(resumedSessionAwaitingFirstPrompt, null);
-                  yield* runtime.cancel.pipe(
-                    Effect.catchCause((cause) =>
-                      Effect.logWarning("orchestration-v2.acp-stall-recovery-cancel-failed", {
-                        driver,
-                        providerSessionId: input.providerSessionId,
-                        sessionId: context.nativeThreadId,
-                        cause,
-                      }),
-                    ),
-                  );
-                }
-                return activated;
-              }),
-            );
+              }
+              return activated;
+            });
+            const restartBackoffs = promptStallRecovery.restartBackoffs ?? [];
+            let resumed = yield* Effect.exit(attemptResume);
+            for (
+              let restartRetry = 0;
+              Exit.isFailure(resumed) && restartRetry < restartBackoffs.length;
+              restartRetry += 1
+            ) {
+              if (context.finalized || context.interrupted) return "done" as const;
+              const failureError = Cause.squash(resumed.cause);
+              if (flavor.requiresSignIn?.(failureError) === true) break;
+              const backoff = restartBackoffs[restartRetry]!;
+              yield* Effect.logWarning(
+                "orchestration-v2.acp-prompt-stall-recovery-retrying-start",
+                {
+                  driver,
+                  providerSessionId: input.providerSessionId,
+                  providerTurnId: context.providerTurnId,
+                  attempt,
+                  restartRetry: restartRetry + 1,
+                  cause: resumed.cause,
+                },
+              );
+              yield* requireRuntimeRestart;
+              yield* Effect.sleep(backoff);
+              if (context.finalized || context.interrupted) return "done" as const;
+              resumed = yield* Effect.exit(attemptResume);
+            }
             const nextGeneration = yield* Ref.get(runtimeCallbackGeneration);
             if (Exit.isFailure(resumed)) {
               yield* Effect.logWarning("orchestration-v2.acp-prompt-stall-recovery-failed", {
@@ -13468,7 +13516,8 @@ export const makeAcpAdapter = Effect.fn("makeAcpAdapter")(function* (options: Ac
               foregroundIdle: yield* Deferred.make<void>(),
               promptSequence: 0,
               outcomeResumed: false,
-              stallRecoveryCount: 0,
+              consecutiveStallRecoveryCount: 0,
+              totalStallRecoveryCount: 0,
               sawBackgroundActivity: false,
               promptSentAt: null,
               promptStarted,

@@ -9,6 +9,7 @@ import {
 import type { SelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -86,7 +87,12 @@ const ANTIGRAVITY_IDLE_TIMEOUT_MS = 30 * 60_000;
 // Healthy turns stream their first thought/message chunk within ~55s; recovering at 90s
 // avoids 5m-10m freezes while leaving long tools, approvals, subagents, and swarms untouched.
 const ANTIGRAVITY_STREAM_STALL_IDLE_TIMEOUT = "90 seconds";
-const ANTIGRAVITY_STREAM_STALL_MAX_RETRIES = 2;
+const ANTIGRAVITY_STREAM_STALL_MAX_CONSECUTIVE_RETRIES = 3;
+const ANTIGRAVITY_STREAM_STALL_MAX_TOTAL_RETRIES = 10;
+const ANTIGRAVITY_STREAM_STALL_RESTART_BACKOFFS: ReadonlyArray<Duration.Input> = [
+  "2 seconds",
+  "5 seconds",
+];
 const ANTIGRAVITY_STREAM_STALL_RESUME_PROMPT = "continue";
 const ANTIGRAVITY_PROVIDER = ProviderDriverKind.make("antigravity");
 // Updates agy sends only once it works on a prompt, unlike session metadata.
@@ -509,8 +515,10 @@ export function makeAntigravityAcpAdapterFlavor(
     promptInactivityTimeout: "15 minutes",
     promptStallRecovery: {
       idleTimeout: ANTIGRAVITY_STREAM_STALL_IDLE_TIMEOUT,
-      maxRetries: ANTIGRAVITY_STREAM_STALL_MAX_RETRIES,
+      maxRetries: ANTIGRAVITY_STREAM_STALL_MAX_CONSECUTIVE_RETRIES,
+      maxTotalRetries: ANTIGRAVITY_STREAM_STALL_MAX_TOTAL_RETRIES,
       resumePrompt: ANTIGRAVITY_STREAM_STALL_RESUME_PROMPT,
+      restartBackoffs: ANTIGRAVITY_STREAM_STALL_RESTART_BACKOFFS,
     },
     geminiPromptUsage: true,
     ...(profileDirectory === undefined

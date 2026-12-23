@@ -1441,7 +1441,7 @@ describe("AntigravityAdapter silent prompts", () => {
               e.turnItem.status === "running" &&
               e.turnItem.failure.code === "STREAM_IDLE_TIMEOUT" &&
               e.turnItem.retry?.attempt === 1 &&
-              e.turnItem.retry?.maxAttempts === 2,
+              e.turnItem.retry?.maxAttempts === 3,
           ),
         );
         assert.isTrue(
@@ -1472,13 +1472,168 @@ describe("AntigravityAdapter silent prompts", () => {
         assert.equal(yield* Queue.take(promptEntered), 2);
         assert.equal(agy.spawnCount(), 3);
         yield* TestClock.adjust("90 seconds");
+        assert.equal(yield* Queue.take(promptEntered), 3);
+        assert.equal(agy.spawnCount(), 4);
+        yield* TestClock.adjust("90 seconds");
 
         const terminal = yield* turn.awaitTerminal();
         assert.equal(terminal.status, "failed");
         assert.equal(terminal.failure?.code, "STREAM_IDLE_TIMEOUT");
         assert.equal(terminal.failure?.class, "transport_error");
         assert.equal(terminal.failure?.retryable, true);
+        assert.equal(agy.spawnCount(), 4);
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "resets consecutive stall recovery count after recovered prompt makes progress across a multi-step turn",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-reset-");
+        const stepReady = yield* Queue.unbounded<number>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: (index) => ({
+            onPrompt: Effect.fn(`stallReset.onPrompt.${index}`)(function* (_p, _o, ctrl) {
+              const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                ctrl.emitSessionUpdate(
+                  normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                );
+              if (index < 4) {
+                yield* emitNorm(u.thought(`Working on step ${index}.`));
+                yield* emitNorm(
+                  u.tc(`call_step_${index}`, `Run step ${index}`, "execute", "in_progress", {
+                    CommandLine: `echo step-${index}`,
+                  }),
+                );
+                yield* emitNorm(
+                  u.tc(`call_step_${index}`, `Run step ${index}`, "execute", "completed"),
+                );
+                yield* Queue.offer(stepReady, index);
+                return yield* Effect.never;
+              }
+              yield* emitNorm(u.msg("Completed after 4 separate stream stalls."));
+              yield* emitNorm(AGY_USAGE);
+              return END_TURN;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Run multi-step investigation.");
+        for (let step = 0; step < 4; step += 1) {
+          assert.equal(yield* Queue.take(stepReady), step);
+          yield* TestClock.adjust("90 seconds");
+        }
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed", terminal.failure?.message);
+        assert.equal(agy.spawnCount(), 5);
+        assert.include(
+          agy.harness.assistantText(turn),
+          "Completed after 4 separate stream stalls.",
+        );
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "retries transient model-unavailable startup failure with backoff during stall recovery",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-restart-backoff-");
+        const promptEntered = yield* Queue.unbounded<number>();
+        const failedStart = yield* Deferred.make<void>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          runtime: (index) => ({
+            ...(index === 1
+              ? {
+                  models: { currentModelId: "unavailable-model", availableModels: [] },
+                  configOptions: [],
+                  onResumeSession: (id) =>
+                    Deferred.succeed(failedStart, undefined).pipe(
+                      Effect.as({
+                        ...agyStartResult(id, { omitConfig: true }),
+                        sessionSetupResult: {
+                          sessionId: id,
+                          modes: agyModes(),
+                          models: { currentModelId: "unavailable-model", availableModels: [] },
+                        },
+                      }),
+                    ),
+                }
+              : {}),
+            onPrompt: Effect.fn(`stallBackoff.onPrompt.${index}`)(function* (_p, _o, ctrl) {
+              const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                ctrl.emitSessionUpdate(
+                  normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                );
+              yield* Queue.offer(promptEntered, index);
+              if (index === 0) {
+                return yield* Effect.never;
+              }
+              yield* emitNorm(u.msg("Recovered after transient startup retry."));
+              yield* emitNorm(AGY_USAGE);
+              return END_TURN;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Check after transient restart error.");
+        assert.equal(yield* Queue.take(promptEntered), 0);
+        yield* TestClock.adjust("90 seconds");
+        yield* Deferred.await(failedStart);
+        // Yield so the recovery fiber finishes configureSession failure and registers its backoff sleep.
+        for (let i = 0; i < 8; i += 1) yield* Effect.yieldNow;
+        yield* TestClock.adjust("2 seconds");
+        assert.equal(yield* Queue.take(promptEntered), 2);
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "completed", terminal.failure?.message);
         assert.equal(agy.spawnCount(), 3);
+        assert.include(agy.harness.assistantText(turn), "Recovered after transient startup retry.");
+      }).pipe(Effect.provide(layerSession)),
+  );
+
+  it.effect(
+    "stops recovering once the per-turn total stall recovery limit is reached even with progress between stalls",
+    () =>
+      Effect.gen(function* () {
+        const profile = yield* makeAgyProfile("t3-ag-stall-total-cap-");
+        const stepReady = yield* Queue.unbounded<number>();
+        const agy = yield* openAgyHarness({
+          profileDirectory: profile.dir,
+          flavorOverrides: {
+            promptStallRecovery: {
+              idleTimeout: "90 seconds",
+              maxRetries: 3,
+              maxTotalRetries: 4,
+              resumePrompt: "continue",
+            },
+          },
+          runtime: (index) => ({
+            onPrompt: Effect.fn(`stallTotalCap.onPrompt.${index}`)(function* (_p, _o, ctrl) {
+              const emitNorm = (update: EffectAcpSchema.SessionUpdate) =>
+                ctrl.emitSessionUpdate(
+                  normalizeAntigravitySessionUpdate({ sessionId: SESSION_ID, update }).update,
+                );
+              yield* emitNorm(u.thought(`Step ${index}`));
+              yield* Queue.offer(stepReady, index);
+              return yield* Effect.never;
+            }),
+          }),
+        });
+
+        const turn = yield* agy.thread.startTurn("Keep stalling after progress.");
+        for (let step = 0; step <= 4; step += 1) {
+          assert.equal(yield* Queue.take(stepReady), step);
+          yield* TestClock.adjust("90 seconds");
+        }
+
+        const terminal = yield* turn.awaitTerminal();
+        assert.equal(terminal.status, "failed");
+        assert.equal(terminal.failure?.code, "STREAM_IDLE_TIMEOUT");
+        assert.include(terminal.failure?.message ?? "", "4 automatic stall recoveries");
+        assert.equal(agy.spawnCount(), 5);
       }).pipe(Effect.provide(layerSession)),
   );
 
